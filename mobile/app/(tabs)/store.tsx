@@ -21,7 +21,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
 import { appAlert } from '../../lib/alert';
 import { useRequireRole } from '../../lib/guards';
-import { supabase } from '../../lib/supabase';
+import { supabase, uniqueChannelName } from '../../lib/supabase';
 import { CATS, peso, PRODUCT_CATEGORY_LABELS, UNITS } from '../../lib/constants';
 import { getProductImages, Product, Store } from '../../lib/data';
 import { getPickupCountdown } from '../../lib/notifications';
@@ -217,7 +217,7 @@ export default function SellerDashboard() {
     if (!allowed || !store?.id) return;
     let active = true;
     const ch = supabase
-      .channel(`rn-seller-orders-${store.id}`)
+      .channel(uniqueChannelName(`rn-seller-orders-${store.id}`))
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'orders', filter: `store_id=eq.${store.id}` },

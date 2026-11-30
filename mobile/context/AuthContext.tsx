@@ -4,7 +4,7 @@ import { Session } from '@supabase/supabase-js';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as WebBrowser from 'expo-web-browser';
 import * as Linking from 'expo-linking';
-import { supabase } from '../lib/supabase';
+import { supabase, uniqueChannelName } from '../lib/supabase';
 import { UserProfile } from '../lib/data';
 import { ONBOARDING_KEY } from '../lib/constants';
 import { presentLocalPushNotification, unregisterDevicePushToken } from '../lib/push';
@@ -360,7 +360,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
 
     const profileCh = supabase
-      .channel(`rn-auth-restriction-${uid}`)
+      .channel(uniqueChannelName(`rn-auth-restriction-${uid}`))
       .on(
         'postgres_changes',
         { event: 'UPDATE', schema: 'public', table: 'profiles', filter: `id=eq.${uid}` },

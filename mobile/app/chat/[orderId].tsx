@@ -21,7 +21,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
 import { useNotifications } from '../../context/NotificationContext';
 import { ChatMessage, OrderRecord } from '../../lib/data';
-import { supabase } from '../../lib/supabase';
+import { supabase, uniqueChannelName } from '../../lib/supabase';
 import { peso, UNITS } from '../../lib/constants';
 import { LIST_PERF_PROPS } from '../../lib/perf';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
@@ -264,8 +264,8 @@ export default function ChatScreen() {
       }
     })();
 
-    const channel = supabase
-      .channel(`rn-chat-${orderId}`, { config: { broadcast: { self: false } } })
+    const dbChannel = supabase
+      .channel(uniqueChannelName(`rn-chat-db-${orderId}`))
       .on(
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'messages', filter: `order_id=eq.${orderId}` },
@@ -338,6 +338,13 @@ export default function ChatScreen() {
           );
         }
       )
+      .subscribe((status) => {
+        if (!active) return;
+        setRealtimeLive(status === 'SUBSCRIBED');
+      });
+
+    const typingChannel = supabase
+      .channel(`rn-chat-${orderId}`, { config: { broadcast: { self: false } } })
       .on('broadcast', { event: 'typing' }, (event) => {
         if (!active) return;
         const p = event?.payload as { userId?: string; typing?: boolean } | undefined;
@@ -355,12 +362,9 @@ export default function ChatScreen() {
           setPeerTyping(false);
         }
       })
-      .subscribe((status) => {
-        if (!active) return;
-        setRealtimeLive(status === 'SUBSCRIBED');
-      });
+      .subscribe();
 
-    channelRef.current = channel;
+    channelRef.current = typingChannel;
 
     return () => {
       active = false;
@@ -369,7 +373,8 @@ export default function ChatScreen() {
       if (peerTypingTimerRef.current) clearTimeout(peerTypingTimerRef.current);
       scrollTimersRef.current.forEach((t) => clearTimeout(t));
       scrollTimersRef.current.clear();
-      supabase.removeChannel(channel);
+      supabase.removeChannel(dbChannel);
+      supabase.removeChannel(typingChannel);
     };
   }, [markUnreadRead, orderId, scheduleScrollToEnd, userId]);
 

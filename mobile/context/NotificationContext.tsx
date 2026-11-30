@@ -3,7 +3,7 @@ import { AppState, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter, useSegments } from 'expo-router';
 import { useAuth } from './AuthContext';
-import { supabase } from '../lib/supabase';
+import { supabase, uniqueChannelName } from '../lib/supabase';
 import {
   ensureDefaultMobilePushEnabled,
   fetchAllNotifications,
@@ -354,7 +354,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     (async () => {
       // 1. Live advisories
       const advisoryCh = supabase
-        .channel(`rn-advisory-toast-${userId}`)
+        .channel(uniqueChannelName(`rn-advisory-toast-${userId}`))
         .on(
           'postgres_changes',
           { event: 'INSERT', schema: 'public', table: 'advisories' },
@@ -433,7 +433,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
 
       // 1b. Direct account moderation warnings (works even if advisories realtime is filtered)
       const modWarnCh = supabase
-        .channel(`rn-mod-warn-${userId}`)
+        .channel(uniqueChannelName(`rn-mod-warn-${userId}`))
         .on(
           'postgres_changes',
           {
@@ -458,7 +458,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
 
       // 2. Order status changes — listen to INSERT on order_status_notifications (only fires on genuine status transitions, avoiding REPLICA IDENTITY FULL duplicate alerts)
       const orderStatusCh = supabase
-        .channel(`rn-order-toast-${userId}`)
+        .channel(uniqueChannelName(`rn-order-toast-${userId}`))
         .on(
           'postgres_changes',
           {
@@ -542,7 +542,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         const storeIds = await getOwnedStoreIds(userId);
         if (!cancelled && storeIds.length > 0) {
           const resCh = supabase
-            .channel(`rn-res-notif-${userId}`)
+            .channel(uniqueChannelName(`rn-res-notif-${userId}`))
             .on(
               'postgres_changes',
               {
@@ -586,7 +586,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       // 4. Unread chat messages on ALL of the user's orders (RLS scopes events strictly to user's orders, so new orders & >100 orders work live)
       if (!cancelled) {
         const msgCh = supabase
-          .channel(`rn-msg-notif-${userId}`)
+          .channel(uniqueChannelName(`rn-msg-notif-${userId}`))
           .on(
             'postgres_changes',
             {

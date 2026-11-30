@@ -10,7 +10,7 @@ import {
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { SwipeTabContent } from '../../components/SwipeTabContent';
 import { useAuth } from '../../context/AuthContext';
@@ -18,7 +18,7 @@ import { appAlert } from '../../lib/alert';
 import { LIST_PERF_PROPS } from '../../lib/perf';
 import { getMyOrders, OrderRecord } from '../../lib/data';
 import { getPickupCountdown } from '../../lib/notifications';
-import { supabase } from '../../lib/supabase';
+import { supabase, uniqueChannelName } from '../../lib/supabase';
 import { peso } from '../../lib/constants';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
 
@@ -65,12 +65,18 @@ export default function OrdersScreen() {
     }
   }, [session?.user?.id]);
 
+  useFocusEffect(
+    useCallback(() => {
+      loadOrders();
+    }, [loadOrders])
+  );
+
   useEffect(() => {
     loadOrders();
     if (!session?.user?.id) return;
 
     const ch = supabase
-      .channel(`rn-orders-${session.user.id}`)
+      .channel(uniqueChannelName(`rn-orders-${session.user.id}`))
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'orders', filter: `buyer_id=eq.${session.user.id}` },
