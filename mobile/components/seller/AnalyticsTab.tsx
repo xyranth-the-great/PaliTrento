@@ -17,9 +17,9 @@ const STATUS_ROWS = [
 
 export function AnalyticsTab({ analytics }: { analytics: SellerAnalytics }) {
   const maxDailyOrders = Math.max(1, ...analytics.dailySeries.map((d) => d.orders));
-  const totalPay = Math.max(1, analytics.paymentCounts.CASH + analytics.paymentCounts.GCASH);
-  const cashPct = Math.round((analytics.paymentCounts.CASH / totalPay) * 100);
-  const gcashPct = analytics.totalOrders > 0 ? 100 - cashPct : 0;
+  const paidOrders = analytics.paymentCounts.CASH + analytics.paymentCounts.GCASH;
+  const cashPct = paidOrders > 0 ? Math.round((analytics.paymentCounts.CASH / paidOrders) * 100) : 0;
+  const gcashPct = paidOrders > 0 ? 100 - cashPct : 0;
 
   return (
     <View style={{ gap: 12 }}>
@@ -114,7 +114,7 @@ export function AnalyticsTab({ analytics }: { analytics: SellerAnalytics }) {
             <Ionicons name="cash-outline" size={18} color={COLORS.primary} />
             <Text style={styles.payVal}>{analytics.paymentCounts.CASH}</Text>
             <Text style={styles.payLabel}>
-              Cash ({analytics.totalOrders > 0 ? `${cashPct}%` : '0%'})
+              Cash ({paidOrders > 0 ? `${cashPct}%` : '0%'})
             </Text>
           </View>
           <View style={styles.payTile}>
@@ -213,7 +213,8 @@ function HealthBadge({
 const styles = StyleSheet.create({
   kpiGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
   kpiTile: {
-    width: '48.4%',
+    flexBasis: '47%',
+    flexGrow: 1,
     backgroundColor: COLORS.card,
     borderRadius: RADIUS.lg,
     borderWidth: 1,
@@ -307,7 +308,8 @@ const styles = StyleSheet.create({
   topRev: { fontSize: 13.5, fontFamily: FONTS.extrabold, color: COLORS.primary },
   healthGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   healthTile: {
-    width: '48.2%',
+    flexBasis: '47%',
+    flexGrow: 1,
     borderRadius: RADIUS.md,
     padding: 11,
     gap: 2,

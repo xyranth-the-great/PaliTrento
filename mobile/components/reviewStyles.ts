@@ -5,7 +5,7 @@ export const reviewStyles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: COLORS.bg },
   center: { alignItems: 'center', justifyContent: 'center' },
   cover: { width: '100%', height: 180, borderRadius: RADIUS.lg, backgroundColor: COLORS.mutedBg },
-  pillRow: { flexDirection: 'row', gap: 6, marginTop: 12 },
+  pillRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 12 },
   adminNote: { marginTop: 10, fontSize: 12, fontFamily: FONTS.medium, color: COLORS.warn, backgroundColor: COLORS.warnBg, padding: 10, borderRadius: RADIUS.sm },
   desc: { marginTop: 10, fontSize: 13, fontFamily: FONTS.medium, color: COLORS.inkSecondary, lineHeight: 19 },
   info: { flexDirection: 'row', justifyContent: 'space-between', gap: 12, paddingVertical: 10 },

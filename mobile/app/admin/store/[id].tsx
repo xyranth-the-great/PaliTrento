@@ -1,11 +1,26 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Image, Linking, Modal, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Image,
+  KeyboardAvoidingView,
+  Linking,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { appAlert } from '../../../lib/alert';
+import { useRequireRole } from '../../../lib/guards';
 import { supabase } from '../../../lib/supabase';
 import { CATS, formatHours, PAY } from '../../../lib/constants';
+import { formatPurok } from '../../../lib/data';
 import { adminApproveStore, adminReviewPermit, adminSetStoreStatus, adminStatus, PERMITS } from '../../../lib/seller';
 import { adminRestoreSuspendedStore } from '../../../lib/admin';
 import { Button, Card, ScreenHeader, SectionLabel, StatusPill } from '../../../components/ui';
@@ -27,6 +42,7 @@ export default function AdminStoreReview() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { allowed, checking } = useRequireRole('admin');
   const [store, setStore] = useState<Record<string, any> | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
@@ -35,23 +51,32 @@ export default function AdminStoreReview() {
   const [note, setNote] = useState('');
 
   const load = useCallback(async () => {
-    const { data } = await supabase.from('stores').select('*').eq('id', String(id)).maybeSingle();
-    setStore(data);
-    setLoading(false);
-  }, [id]);
+    if (!allowed || !id) {
+      setLoading(false);
+      return;
+    }
+    try {
+      const { data } = await supabase.from('stores').select('*').eq('id', String(id)).maybeSingle();
+      setStore(data);
+    } finally {
+      setLoading(false);
+    }
+  }, [allowed, id]);
 
   useEffect(() => {
+    if (!allowed) return;
     load();
-  }, [load]);
+  }, [allowed, load]);
 
   const run = async (key: string, fn: () => Promise<void>, done?: string) => {
+    if (busy) return;
     setBusy(key);
     try {
       await fn();
       await load();
-      if (done) Alert.alert('Done', done);
+      if (done) appAlert('Done', done);
     } catch (e: any) {
-      Alert.alert('Action failed', e?.message || 'Please try again.');
+      appAlert('Action failed', e?.message || 'Please try again.');
     } finally {
       setBusy(null);
     }
@@ -66,7 +91,7 @@ export default function AdminStoreReview() {
     if (!mode || !store) return;
     const text = note.trim();
     if (mode.kind !== 'accept' && !text) {
-      Alert.alert('Note required', 'Add a short note so the owner knows what to fix.');
+      appAlert('Note required', 'Add a short note so the owner knows what to fix.');
       return;
     }
     const m = mode;
@@ -79,7 +104,7 @@ export default function AdminStoreReview() {
 
   const confirmRestoreStore = () => {
     if (!store) return;
-    Alert.alert(
+    appAlert(
       'Restore suspended store?',
       `Lift the suspension on "${store.business_name}"? If all permits are approved, it will return to Verified status; otherwise it will return to Pending review.`,
       [
@@ -92,17 +117,18 @@ export default function AdminStoreReview() {
     );
   };
 
-  if (loading) {
+  if (checking || loading) {
     return (
       <View style={[styles.screen, styles.center]}>
         <ActivityIndicator size="large" color={COLORS.primary} />
       </View>
     );
   }
+  if (!allowed) return null;
   if (!store) {
     return (
       <View style={styles.screen}>
-        <ScreenHeader title="Store not found" />
+        <ScreenHeader title="Store not found" fallbackHref="/(tabs)/admin" />
       </View>
     );
   }
@@ -111,14 +137,20 @@ export default function AdminStoreReview() {
   const isSuspended = Boolean(store.is_suspended);
   const allOk = PERMITS.every((p) => store[p.statusColumn] === 'APPROVED');
   const decided = !isSuspended && store.approval_status === 'APPROVED';
-  const purokText = store.purok ? (/^\d+$/.test(String(store.purok).trim()) ? `Purok ${String(store.purok).trim()}` : store.purok) : null;
+  const purokText = formatPurok(store.purok);
   const address = [purokText, store.barangay, 'Trento'].filter(Boolean).join(', ');
   const payments = (store.accepted_payments || []).map((p: string) => PAY[p] || p).join(', ');
+  const hasPhone = Boolean(store.contact_number && String(store.contact_number).trim());
+  const hasCoords = store.lat != null && store.lng != null;
+
+  const openExternal = (url: string, fallback: string) => {
+    Linking.openURL(url).catch(() => appAlert('Unable to open', fallback));
+  };
 
   return (
     <View style={styles.screen}>
       <StatusBar style="dark" />
-      <ScreenHeader title={store.business_name} subtitle={store.trn_code} />
+      <ScreenHeader title={store.business_name} subtitle={store.trn_code} fallbackHref="/(tabs)/admin" />
       <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 165 }}>
         {store.storefront_image_url ? (
           <Pressable onPress={() => setPreview(store.storefront_image_url)}>
@@ -190,15 +222,35 @@ export default function AdminStoreReview() {
         <Card style={{ paddingVertical: 4 }}>
           <Info label="Type" value={CATS[store.trade_category] || store.trade_category} />
           <Info label="Owner" value={store.proprietor_name} />
-          <Info label="Contact" value={store.contact_number} onPress={() => Linking.openURL(`tel:${store.contact_number}`)} />
+          <Info
+            label="Contact"
+            value={store.contact_number}
+            onPress={
+              hasPhone
+                ? () =>
+                    openExternal(
+                      `tel:${String(store.contact_number).replace(/[^\d+]/g, '')}`,
+                      'Could not open phone dialer on this device.'
+                    )
+                : undefined
+            }
+          />
           <Info label="Address" value={address} />
           <Info label="Landmark" value={store.landmark_reference} />
           <Info label="Hours" value={formatHours(store)} />
           <Info label="Payments" value={payments} />
           <Info
             label="Map"
-            value={store.lat != null ? 'Open in Google Maps' : 'No pin'}
-            onPress={store.lat != null ? () => Linking.openURL(`https://www.google.com/maps/search/?api=1&query=${store.lat},${store.lng}`) : undefined}
+            value={hasCoords ? 'Open in Google Maps' : 'No pin'}
+            onPress={
+              hasCoords
+                ? () =>
+                    openExternal(
+                      `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${store.lat},${store.lng}`)}`,
+                      'Could not open Maps on this device.'
+                    )
+                : undefined
+            }
             last
           />
         </Card>
@@ -246,7 +298,7 @@ export default function AdminStoreReview() {
         </View>
       ) : null}
 
-      <Modal visible={!!preview} transparent animationType="fade" onRequestClose={() => setPreview(null)}>
+      <Modal visible={!!preview} transparent statusBarTranslucent animationType="fade" onRequestClose={() => setPreview(null)}>
         <Pressable style={styles.previewBg} onPress={() => setPreview(null)}>
           {preview ? <Image source={{ uri: preview }} style={styles.previewImg} resizeMode="contain" /> : null}
           <View style={[styles.previewClose, { top: insets.top + 12 }]}>
@@ -255,18 +307,23 @@ export default function AdminStoreReview() {
         </Pressable>
       </Modal>
 
-      <Modal visible={!!mode} transparent animationType="slide" onRequestClose={() => setMode(null)}>
-        <Pressable style={styles.backdrop} onPress={() => setMode(null)} />
-        <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 16) + 8 }]}>
-          <View style={styles.grabber} />
-          <Text style={styles.sheetTitle}>{modeTitle(mode)}</Text>
-          <Text style={styles.small}>{mode?.kind === 'accept' ? 'Optional note for the owner.' : 'The owner will see this note.'}</Text>
-          <TextInput value={note} onChangeText={setNote} multiline placeholder="Write a short note..." placeholderTextColor={COLORS.muted} style={styles.sheetInput} />
-          <View style={styles.btnRow}>
-            <Button title="Back" variant="outline" onPress={() => setMode(null)} style={{ flex: 1 }} />
-            <Button title={mode?.kind === 'accept' ? 'Approve' : 'Submit'} variant={mode?.kind === 'accept' ? 'primary' : 'danger'} onPress={submit} style={{ flex: 1 }} />
+      <Modal visible={!!mode} transparent statusBarTranslucent animationType="slide" onRequestClose={() => setMode(null)}>
+        <KeyboardAvoidingView
+          style={{ flex: 1, justifyContent: 'flex-end' }}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
+          <Pressable style={styles.backdrop} onPress={() => setMode(null)} />
+          <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 16) + 8 }]}>
+            <View style={styles.grabber} />
+            <Text style={styles.sheetTitle}>{modeTitle(mode)}</Text>
+            <Text style={styles.small}>{mode?.kind === 'accept' ? 'Optional note for the owner.' : 'The owner will see this note.'}</Text>
+            <TextInput value={note} onChangeText={setNote} multiline placeholder="Write a short note..." placeholderTextColor={COLORS.muted} style={styles.sheetInput} />
+            <View style={styles.btnRow}>
+              <Button title="Back" variant="outline" onPress={() => setMode(null)} style={{ flex: 1 }} />
+              <Button title={mode?.kind === 'accept' ? 'Approve' : 'Submit'} variant={mode?.kind === 'accept' ? 'primary' : 'danger'} onPress={submit} style={{ flex: 1 }} />
+            </View>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );

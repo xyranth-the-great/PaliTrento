@@ -18,6 +18,7 @@ export type MessageDeliveryStatus = 'sending' | 'sent' | 'read' | 'failed';
 export function isSameCalendarDay(aIso: string, bIso: string): boolean {
   const a = new Date(aIso);
   const b = new Date(bIso);
+  if (Number.isNaN(a.getTime()) || Number.isNaN(b.getTime())) return false;
   return (
     a.getFullYear() === b.getFullYear() &&
     a.getMonth() === b.getMonth() &&
@@ -27,6 +28,7 @@ export function isSameCalendarDay(aIso: string, bIso: string): boolean {
 
 export function formatChatDateLabel(iso: string): string {
   const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
   const now = new Date();
   if (isSameCalendarDay(iso, now.toISOString())) return 'Today';
   const yesterday = new Date(now);
@@ -40,7 +42,9 @@ export function formatChatDateLabel(iso: string): string {
 }
 
 export function formatChatTime(iso: string): string {
-  return new Date(iso).toLocaleTimeString('en-PH', {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('en-PH', {
     hour: 'numeric',
     minute: '2-digit',
   });
@@ -114,11 +118,21 @@ export const AnimatedMessageBubble = React.memo(function AnimatedMessageBubble({
   const enterScale = useRef(new Animated.Value(shouldAnimate ? 0.94 : 1)).current;
   const pressScale = useRef(new Animated.Value(1)).current;
   const deliveryOpacity = useRef(new Animated.Value(status === 'sending' ? 0.78 : 1)).current;
+  const hasAnimatedRef = useRef(!shouldAnimate);
 
   const [showExactMeta, setShowExactMeta] = useState(false);
 
   useEffect(() => {
-    if (!shouldAnimate) return;
+    if (!shouldAnimate || hasAnimatedRef.current) {
+      // Snap cleanly to end state so fast DB confirmations (<200ms) or async reduced-motion never freeze a bubble semi-transparent
+      opacity.setValue(1);
+      translateY.setValue(0);
+      translateX.setValue(0);
+      enterScale.setValue(1);
+      hasAnimatedRef.current = true;
+      return;
+    }
+    hasAnimatedRef.current = true;
     const delay = IS_LOW_END_ANDROID ? Math.min(entranceDelay, 40) : Math.min(entranceDelay, 120);
     const anim = Animated.parallel([
       Animated.timing(opacity, {
@@ -174,7 +188,14 @@ export const AnimatedMessageBubble = React.memo(function AnimatedMessageBubble({
             useNativeDriver: true,
           }),
     ]);
-    anim.start();
+    anim.start(({ finished }) => {
+      if (!finished) {
+        opacity.setValue(1);
+        translateY.setValue(0);
+        translateX.setValue(0);
+        enterScale.setValue(1);
+      }
+    });
     return () => anim.stop();
   }, [enterScale, entranceDelay, opacity, shouldAnimate, translateX, translateY]);
 

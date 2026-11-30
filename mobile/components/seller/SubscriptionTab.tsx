@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Image,
   Modal,
@@ -13,6 +13,7 @@ import { peso } from '../../lib/constants';
 import { Store } from '../../lib/data';
 import {
   activatePremiumSubscription,
+  canManageProducts,
   createFeaturedStorePromo,
   FREE_LISTING_QUOTA,
   freeListingsUsed,
@@ -22,7 +23,7 @@ import {
   unlockLockedProducts,
 } from '../../lib/seller';
 import { DemoPaymentConfig } from '../DemoPaymentModal';
-import { Button, Card, SectionLabel, StatusPill } from '../ui';
+import { Button, Card, StatusPill } from '../ui';
 import { WelcomePremiumCelebration } from '../effects';
 import {
   PREMIUM_COPY,
@@ -40,8 +41,6 @@ const LOCK_REASONS: Record<string, string> = {
   SUBSCRIPTION_EXPIRED: 'Subscription Expired',
   UNPAID_LISTING: 'Unpaid Listing',
 };
-
-let premiumSplashShownForPayment = false;
 
 interface SubscriptionTabProps {
   userId: string;
@@ -70,6 +69,22 @@ export function SubscriptionTab({
   const [showWelcomeModal, setShowWelcomeModal] = useState(false);
   const [showProSheet, setShowProSheet] = useState(false);
   const [selectedLocked, setSelectedLocked] = useState<Set<string>>(() => new Set());
+  const splashShownRef = useRef(false);
+
+  // Prune any selected locked product IDs that are no longer locked
+  useEffect(() => {
+    const validIds = new Set(lockedProducts.map((l) => l.product_id));
+    setSelectedLocked((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [lockedProducts]);
 
   const subscription = sub?.subscription || null;
   const planDetails = sub?.plan_details || {
@@ -89,11 +104,14 @@ export function SubscriptionTab({
     grace_period_locked: 0,
     subscription_expired_locked: 0,
   };
-  const featuredPromos: any[] = Array.isArray(sub?.featured_promotions)
-    ? sub.featured_promotions
-    : [];
+  const activeStorePromos: any[] = useMemo(() => {
+    const raw = Array.isArray(sub?.featured_promotions) ? sub.featured_promotions : [];
+    const now = Date.now();
+    return raw.filter((p: any) => p.store_id === store.id && Date.parse(p.expires_at) > now);
+  }, [sub?.featured_promotions, store.id]);
 
   const premium = isPremiumActive(sub);
+  const manageable = canManageProducts(store) && !store.is_suspended && !store.marketplace_removed_at;
   const status = subscription?.status || 'FREE';
   const isGrace = status === 'PAST_DUE';
   const isExpired = status === 'EXPIRED' || status === 'CANCELLED';
@@ -106,16 +124,13 @@ export function SubscriptionTab({
   const remainingFree = Math.max(0, quota - Math.min(used, quota));
   const progressPct = quota > 0 ? Math.min(100, (Math.min(used, quota) / quota) * 100) : 0;
 
-  const storeHasActivePromo = useMemo(
-    () =>
-      featuredPromos.some(
-        (p) => p.store_id === store.id && Date.parse(p.expires_at) > Date.now()
-      ),
-    [featuredPromos, store.id]
-  );
+  const storeHasActivePromo = activeStorePromos.length > 0;
 
-  const renewalDateText = subscription?.current_period_end
-    ? new Date(subscription.current_period_end).toLocaleDateString('en-PH', {
+  const currentPeriodEnd =
+    subscription?.current_period_end ?? profile?.premium_details?.current_period_end ?? null;
+
+  const renewalDateText = currentPeriodEnd
+    ? new Date(currentPeriodEnd).toLocaleDateString('en-PH', {
         year: 'numeric',
         month: 'long',
         day: 'numeric',
@@ -127,9 +142,9 @@ export function SubscriptionTab({
     : 0;
 
   const startUpgradePayment = () => {
-    premiumSplashShownForPayment = false;
+    splashShownRef.current = false;
     const wasPremium = premium;
-    const paymentRef = `demo-premium-${Date.now()}`;
+    let lastPaymentRef = '';
     setShowUpgradeModal(false);
     onStartPayment({
       amount: 49,
@@ -138,7 +153,8 @@ export function SubscriptionTab({
         'Activate Premium subscription for ₱49/month. Unlimited listings, Premium badge, priority search, and automatic Featured Store eligibility.',
       successMessage: 'Premium subscription is now active!',
       onPay: async () => {
-        await activatePremiumSubscription(userId, paymentRef);
+        lastPaymentRef = `demo-premium-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        await activatePremiumSubscription(userId, lastPaymentRef);
       },
       onDone: async () => {
         await onRefresh();
@@ -147,13 +163,14 @@ export function SubscriptionTab({
           try {
             const freshSub = await getSubscriptionData(userId);
             if (isPremiumActive(freshSub)) {
+              const storageKey = `palitrento_premium_splash_shown_${userId}`;
               const splashKey = String(
-                freshSub?.subscription?.current_period_end || paymentRef
+                freshSub?.subscription?.current_period_end || lastPaymentRef
               );
-              const lastShown = await AsyncStorage.getItem('premium-splash-shown');
-              if (lastShown !== splashKey && !premiumSplashShownForPayment) {
-                await AsyncStorage.setItem('premium-splash-shown', splashKey);
-                premiumSplashShownForPayment = true;
+              const lastShown = await AsyncStorage.getItem(storageKey);
+              if (lastShown !== splashKey && !splashShownRef.current) {
+                await AsyncStorage.setItem(storageKey, splashKey);
+                splashShownRef.current = true;
                 setShowWelcomeModal(true);
               }
             }
@@ -166,7 +183,7 @@ export function SubscriptionTab({
   };
 
   const startFeaturedPayment = () => {
-    if (premium || storeHasActivePromo) return;
+    if (premium || storeHasActivePromo || !manageable) return;
     setShowFeaturedModal(false);
     onStartPayment({
       amount: 10,
@@ -174,7 +191,11 @@ export function SubscriptionTab({
       description: `Feature "${store.business_name}" in the Featured Stores rail for 7 days.`,
       successMessage: `${store.business_name} is now featured for 7 days!`,
       onPay: async () => {
-        await createFeaturedStorePromo(userId, store.id, `demo-featured-${Date.now()}`);
+        await createFeaturedStorePromo(
+          userId,
+          store.id,
+          `demo-featured-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+        );
       },
       onDone: async () => {
         await onRefresh();
@@ -200,7 +221,11 @@ export function SubscriptionTab({
       description: `Unlock ${ids.length} hidden product${ids.length === 1 ? '' : 's'} for ${peso(ids.length)} (₱1 each).`,
       successMessage: `${ids.length} product${ids.length === 1 ? '' : 's'} unlocked and restored to the marketplace!`,
       onPay: async () => {
-        await unlockLockedProducts(userId, ids, `demo-bulk-${Date.now()}`);
+        await unlockLockedProducts(
+          userId,
+          ids,
+          `demo-bulk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+        );
       },
       onDone: async () => {
         setSelectedLocked(new Set());
@@ -217,7 +242,7 @@ export function SubscriptionTab({
       {/* Plan Status Card */}
       {premium ? (
         <PremiumMembershipBanner
-          currentPeriodEnd={profile?.premium_details?.current_period_end ?? null}
+          currentPeriodEnd={currentPeriodEnd}
           onManage={() => setShowProSheet(true)}
         />
       ) : isGrace ? (
@@ -313,8 +338,8 @@ export function SubscriptionTab({
           </View>
         ) : (
           <>
-            {featuredPromos.length > 0 ? (
-              featuredPromos.map((promo, i) => (
+            {activeStorePromos.length > 0 ? (
+              activeStorePromos.map((promo, i) => (
                 <View key={promo.id || i} style={styles.promoRow}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.promoName}>{store.business_name}</Text>
@@ -334,16 +359,24 @@ export function SubscriptionTab({
                 </View>
               ))
             ) : (
-              <Text style={styles.planDesc}>{PREMIUM_COPY.featureStoreCaption}</Text>
+              <Text style={styles.planDesc}>
+                {manageable
+                  ? PREMIUM_COPY.featureStoreCaption
+                  : 'Your store must be approved and active before you can run a Featured Store promotion.'}
+              </Text>
             )}
 
             <Button
               title={
-                storeHasActivePromo ? 'Store Currently Featured' : PREMIUM_COPY.featureStoreCta
+                storeHasActivePromo
+                  ? 'Store Currently Featured'
+                  : !manageable
+                    ? 'Approval Required'
+                    : PREMIUM_COPY.featureStoreCta
               }
               icon="star-outline"
-              variant={storeHasActivePromo ? 'outline' : 'soft'}
-              disabled={storeHasActivePromo}
+              variant={storeHasActivePromo || !manageable ? 'outline' : 'soft'}
+              disabled={storeHasActivePromo || !manageable}
               small
               onPress={() => setShowFeaturedModal(true)}
             />
@@ -448,6 +481,7 @@ export function SubscriptionTab({
       <Modal
         visible={showFeaturedModal}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setShowFeaturedModal(false)}
       >
@@ -479,7 +513,7 @@ export function SubscriptionTab({
       />
 
       {/* Premium Membership Summary Sheet */}
-      <ProSheet visible={showProSheet} onClose={() => setShowProSheet(false)} />
+      <ProSheet visible={showProSheet} onClose={() => setShowProSheet(false)} hideManageCta />
     </View>
   );
 }
@@ -517,7 +551,8 @@ const styles = StyleSheet.create({
   cardHeading: { fontSize: 15, fontFamily: FONTS.extrabold, color: COLORS.ink },
   entGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
   entTile: {
-    width: '48.2%',
+    flexBasis: '47%',
+    flexGrow: 1,
     backgroundColor: COLORS.bg,
     borderRadius: RADIUS.md,
     padding: 11,
@@ -593,33 +628,5 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.xl,
     overflow: 'hidden',
     ...SHADOW.floating,
-  },
-  modalHero: { padding: 18, gap: 6 },
-  modalHeroTitle: { fontSize: 21, fontFamily: FONTS.extrabold, color: COLORS.white },
-  modalHeroPrice: { fontSize: 15, fontFamily: FONTS.bold, color: '#FBC14E' },
-  welcomeCard: {
-    borderRadius: RADIUS.xl,
-    padding: 22,
-    alignItems: 'center',
-    gap: 10,
-    ...SHADOW.floating,
-  },
-  welcomeEmblem: {
-    width: 68,
-    height: 68,
-    borderRadius: 24,
-    backgroundColor: 'rgba(251,193,78,0.18)',
-    borderWidth: 1.5,
-    borderColor: 'rgba(251,193,78,0.45)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  welcomeTitle: { fontSize: 22, fontFamily: FONTS.extrabold, color: COLORS.white, textAlign: 'center' },
-  welcomeSub: {
-    fontSize: 13,
-    fontFamily: FONTS.medium,
-    color: 'rgba(255,255,255,0.82)',
-    textAlign: 'center',
-    lineHeight: 19,
   },
 });

@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { appAlert } from '../../lib/alert';
+import { useRequireRole } from '../../lib/guards';
 import { ADVISORY_CATEGORIES, ADVISORY_PRIORITIES, BARANGAYS } from '../../lib/constants';
 import { adminGetAdvisories, adminSendAdvisory } from '../../lib/seller';
 import { Button, Card, ChipGroup, Field, ScreenHeader, SectionLabel, StatusPill } from '../../components/ui';
@@ -16,6 +18,7 @@ const PRIORITY_TONE: Record<string, 'muted' | 'info' | 'warn' | 'bad'> = {
 
 export default function AdvisoryScreen() {
   const insets = useSafeAreaInsets();
+  const { allowed, checking } = useRequireRole('admin');
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [category, setCategory] = useState('PRICE_CAP');
@@ -24,21 +27,44 @@ export default function AdvisoryScreen() {
   const [days, setDays] = useState('');
   const [sending, setSending] = useState(false);
   const [recent, setRecent] = useState<any[]>([]);
+  const [recentError, setRecentError] = useState<string | null>(null);
 
   const loadRecent = useCallback(async () => {
-    setRecent(await adminGetAdvisories(10));
-  }, []);
+    if (!allowed) return;
+    setRecentError(null);
+    try {
+      setRecent(await adminGetAdvisories(10));
+    } catch (e: any) {
+      setRecentError(e?.message || 'Could not load recent advisories.');
+    }
+  }, [allowed]);
 
   useEffect(() => {
+    if (!allowed) return;
     loadRecent();
-  }, [loadRecent]);
+  }, [allowed, loadRecent]);
 
   const send = async () => {
+    if (sending) return;
     if (!title.trim() || !body.trim()) {
-      Alert.alert('Missing details', 'Title and message are required.');
+      appAlert('Missing details', 'Title and message are required.');
       return;
     }
-    const d = parseInt(days, 10);
+    const trimmedDays = days.trim();
+    let expiresAt: string | null = null;
+    if (trimmedDays) {
+      if (!/^\d+$/.test(trimmedDays)) {
+        appAlert('Invalid expiry', 'Enter a whole number of days between 1 and 365, or leave blank.');
+        return;
+      }
+      const d = parseInt(trimmedDays, 10);
+      if (d < 1 || d > 365) {
+        appAlert('Invalid expiry', 'Expiry must be between 1 and 365 days.');
+        return;
+      }
+      expiresAt = new Date(Date.now() + d * 86400_000).toISOString();
+    }
+
     setSending(true);
     try {
       await adminSendAdvisory({
@@ -47,26 +73,46 @@ export default function AdvisoryScreen() {
         category,
         priority,
         barangay: barangay || null,
-        expires_at: Number.isFinite(d) && d > 0 ? new Date(Date.now() + d * 86400000).toISOString() : null,
+        expires_at: expiresAt,
       });
       setTitle('');
       setBody('');
       setDays('');
-      Alert.alert('Advisory sent', 'Residents will see it in their notifications.');
+      appAlert('Advisory sent', 'Residents will see it in their notifications.');
       loadRecent();
     } catch (e: any) {
-      Alert.alert('Could not send', e?.message || 'Please try again.');
+      appAlert('Could not send', e?.message || 'Please try again.');
     } finally {
       setSending(false);
     }
   };
 
+  if (checking) {
+    return (
+      <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!allowed) return null;
+
   return (
     <View style={styles.screen}>
       <StatusBar style="dark" />
-      <ScreenHeader title="Send advisory" subtitle="Bantay Presyo & public notices" />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }} keyboardShouldPersistTaps="handled">
+      <ScreenHeader
+        title="Send advisory"
+        subtitle="Bantay Presyo & public notices"
+        fallbackHref="/(tabs)/admin"
+      />
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
+        <ScrollView
+          contentContainerStyle={{ padding: 16, paddingBottom: Math.max(insets.bottom, 24) + 24 }}
+          keyboardShouldPersistTaps="handled"
+        >
           <SectionLabel>Message</SectionLabel>
           <Card>
             <Field label="Title" required value={title} onChangeText={setTitle} placeholder="e.g. New price cap for rice" />
@@ -94,7 +140,8 @@ export default function AdvisoryScreen() {
 
           <SectionLabel>Recent advisories</SectionLabel>
           <View style={{ gap: 8 }}>
-            {recent.length === 0 ? <Text style={styles.muted}>No advisories sent yet.</Text> : null}
+            {recentError ? <Text style={[styles.muted, { color: COLORS.bad }]}>{recentError}</Text> : null}
+            {!recentError && recent.length === 0 ? <Text style={styles.muted}>No advisories sent yet.</Text> : null}
             {recent.map((a) => (
               <Card key={a.id} style={{ gap: 6 }}>
                 <View style={{ flexDirection: 'row', gap: 6 }}>

@@ -1,17 +1,30 @@
 import React from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useAuth } from '../context/AuthContext';
 import { ScreenHeader } from '../components/ui';
 import { COLORS, FONTS, RADIUS } from '../lib/theme';
 
 const terms: { intro: string; sections: { title: string; body: string }[] } = require('../assets/terms.json');
 
 export default function TermsScreen() {
+  const insets = useSafeAreaInsets();
+  const { session } = useAuth();
   return (
     <View style={styles.screen}>
       <StatusBar style="dark" />
-      <ScreenHeader title="Terms and Agreement" />
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40, gap: 10 }}>
+      <ScreenHeader
+        title="Terms and Agreement"
+        fallbackHref={session ? '/(tabs)' : '/(auth)/login'}
+      />
+      <ScrollView
+        contentContainerStyle={{
+          padding: 16,
+          paddingBottom: Math.max(40, insets.bottom + 20),
+          gap: 10,
+        }}
+      >
         <Text style={styles.intro}>{terms.intro}</Text>
         {terms.sections.map((s) => (
           <View key={s.title} style={styles.card}>

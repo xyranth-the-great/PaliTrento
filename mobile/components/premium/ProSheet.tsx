@@ -25,7 +25,7 @@ export function formatPremiumRenewalLine(currentPeriodEnd?: string | null): stri
   if (!currentPeriodEnd) return PREMIUM_COPY.nextRenewalUnavailable;
   const parsed = new Date(currentPeriodEnd);
   if (Number.isNaN(parsed.getTime())) return PREMIUM_COPY.nextRenewalUnavailable;
-  const formatted = parsed.toLocaleDateString('en-US', {
+  const formatted = parsed.toLocaleDateString('en-PH', {
     year: 'numeric',
     month: 'long',
     day: 'numeric',
@@ -36,6 +36,7 @@ export function formatPremiumRenewalLine(currentPeriodEnd?: string | null): stri
 export interface ProSheetProps {
   visible: boolean;
   onClose: () => void;
+  hideManageCta?: boolean;
 }
 
 /**
@@ -43,7 +44,7 @@ export interface ProSheetProps {
  * frosted glass panels for every text block, close button, and Android back-button
  * dismissal via `onRequestClose`.
  */
-export function ProSheet({ visible, onClose }: ProSheetProps) {
+export function ProSheet({ visible, onClose, hideManageCta = false }: ProSheetProps) {
   const router = useRouter();
   const { profile } = useAuth();
   const [box, setBox] = useState({ w: 340, h: 460 });
@@ -143,16 +144,18 @@ export function ProSheet({ visible, onClose }: ProSheetProps) {
             </PremiumGlassPanel>
 
             {/* Manage Membership Action */}
-            <Pressable
-              onPress={handleManage}
-              accessibilityRole="button"
-              style={({ pressed }) => [pressed && styles.pressed]}
-            >
-              <PremiumGlassPanel style={styles.manageBtn}>
-                <Text style={styles.manageBtnText}>{PREMIUM_COPY.manageMembership}</Text>
-                <Ionicons name="arrow-forward" size={15} color={PREMIUM_TOKENS.textOnChrome} />
-              </PremiumGlassPanel>
-            </Pressable>
+            {!hideManageCta ? (
+              <Pressable
+                onPress={handleManage}
+                accessibilityRole="button"
+                style={({ pressed }) => [pressed && styles.pressed]}
+              >
+                <PremiumGlassPanel style={styles.manageBtn}>
+                  <Text style={styles.manageBtnText}>{PREMIUM_COPY.manageMembership}</Text>
+                  <Ionicons name="arrow-forward" size={15} color={PREMIUM_TOKENS.textOnChrome} />
+                </PremiumGlassPanel>
+              </Pressable>
+            ) : null}
           </ScrollView>
         </View>
       </View>

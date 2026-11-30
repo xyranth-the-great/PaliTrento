@@ -76,10 +76,9 @@ const ModernTabBar = React.memo(function ModernTabBar({
   }, [state.routes, visible]);
 
   const activeRoute = state.routes[state.index];
-  const activeVisibleIdx = Math.max(
-    0,
-    visibleRoutes.findIndex((item) => item.route.name === activeRoute?.name)
-  );
+  const rawVisibleIdx = visibleRoutes.findIndex((item) => item.route.name === activeRoute?.name);
+  const showSlidingPill = rawVisibleIdx >= 0;
+  const activeVisibleIdx = Math.max(0, rawVisibleIdx);
 
   // Keep swipe bridge synced with the latest navigator state without causing parent re-renders
   navBridgeRef.current = {
@@ -128,7 +127,7 @@ const ModernTabBar = React.memo(function ModernTabBar({
       onLayout={handleDockLayout}
       style={[styles.dock, { paddingBottom: Math.max(insets.bottom, 8) }]}
     >
-      {dockWidth > 0 ? (
+      {dockWidth > 0 && showSlidingPill ? (
         <Animated.View
           pointerEvents="none"
           style={[
@@ -213,10 +212,11 @@ export default function TabsLayout() {
     PanResponder.create({
       onMoveShouldSetPanResponder: (_evt, gesture) => {
         const currentName = navBridgeRef.current.activeName;
-        if (currentName === 'map') return false;
+        // Pause outer tab-swipe on screens with map panning or nested SwipeTabContent / carousels
+        if (['map', 'orders', 'store', 'admin'].includes(currentName)) return false;
         const absDx = Math.abs(gesture.dx);
         const absDy = Math.abs(gesture.dy);
-        if (absDx < 28 || absDx < absDy * 1.8) return false;
+        if (absDx < 36 || absDx < absDy * 2.1) return false;
 
         const tabs = visibleRef.current;
         const idx = tabs.indexOf(currentName);

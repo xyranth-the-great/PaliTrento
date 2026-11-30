@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Alert, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
+import { appAlert } from '../../lib/alert';
 import { sendEmailCode, verifyEmailCode } from '../../lib/account';
 import { clearPendingRegistration, getPendingRegistration } from '../../lib/pendingRegistration';
 import { Button, ScreenHeader } from '../../components/ui';
@@ -14,12 +15,16 @@ const RESEND_SECONDS = 60;
 
 export default function VerifyEmailScreen() {
   const router = useRouter();
-  const { email } = useLocalSearchParams<{ email: string }>();
+  const { email } = useLocalSearchParams<{ email?: string }>();
   const { signUpWithEmail, signInWithEmail } = useAuth();
   const inputRef = useRef<React.ElementRef<typeof TextInput>>(null);
 
+  const pendingOnMount = getPendingRegistration();
+  const targetEmail = pendingOnMount?.email || (typeof email === 'string' ? email : '');
+
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const [resending, setResending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cooldown, setCooldown] = useState(RESEND_SECONDS);
 
@@ -30,7 +35,7 @@ export default function VerifyEmailScreen() {
 
   useEffect(() => {
     if (!getPendingRegistration()) {
-      Alert.alert('Registration expired', 'Please fill in the registration form again.', [
+      appAlert('Registration expired', 'Please fill in the registration form again.', [
         { text: 'OK', onPress: () => router.replace('/(auth)/register') },
       ]);
     }
@@ -39,11 +44,16 @@ export default function VerifyEmailScreen() {
   const submit = async (value = code) => {
     if (value.length !== LENGTH || busy) return;
     const pending = getPendingRegistration();
-    if (!pending) return;
+    if (!pending) {
+      appAlert('Registration expired', 'Please fill in the registration form again.', [
+        { text: 'OK', onPress: () => router.replace('/(auth)/register') },
+      ]);
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      const ok = await verifyEmailCode(String(email), value);
+      const ok = await verifyEmailCode(pending.email, value);
       if (!ok) {
         setError('Invalid or expired code. Please try again.');
         setCode('');
@@ -58,40 +68,53 @@ export default function VerifyEmailScreen() {
       const login = await signInWithEmail(pending.email, pending.password);
       clearPendingRegistration();
       if (login.error) {
-        Alert.alert('Account created', 'Your email is verified. Please log in.', [
+        appAlert('Account created', 'Your email is verified. Please log in.', [
           { text: 'Log in', onPress: () => router.replace('/(auth)/login') },
         ]);
         return;
       }
       router.replace(pending.role === 'business_owner' ? '/seller/store-setup' : '/(tabs)');
+    } catch (e: any) {
+      setError(e?.message || 'Verification failed. Check your connection and try again.');
     } finally {
       setBusy(false);
     }
   };
 
   const resend = async () => {
-    if (cooldown > 0) return;
-    const { error: err } = await sendEmailCode(String(email));
-    if (err) setError(err);
-    else {
-      setError(null);
-      setCooldown(RESEND_SECONDS);
-      Alert.alert('Code sent', `A new code was sent to ${email}.`);
+    if (cooldown > 0 || resending) return;
+    const pending = getPendingRegistration();
+    const dest = pending?.email || targetEmail;
+    if (!dest) return;
+    setResending(true);
+    try {
+      const { error: err } = await sendEmailCode(dest);
+      if (err) {
+        setError(err);
+      } else {
+        setError(null);
+        setCooldown(RESEND_SECONDS);
+        appAlert('Code sent', `A new code was sent to ${dest}.`);
+      }
+    } catch (e: any) {
+      setError(e?.message || 'Could not resend verification code.');
+    } finally {
+      setResending(false);
     }
   };
 
   return (
     <View style={styles.screen}>
       <StatusBar style="dark" />
-      <ScreenHeader title="Verify your email" />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <ScreenHeader title="Verify your email" fallbackHref="/(auth)/register" />
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
         <View style={styles.body}>
           <View style={styles.icon}>
             <Ionicons name="mail-open-outline" size={30} color={COLORS.amber} />
           </View>
           <Text style={styles.title}>Enter the 6-digit code</Text>
           <Text style={styles.sub}>
-            We sent it to <Text style={styles.email}>{email}</Text>
+            We sent it to <Text style={styles.email}>{targetEmail}</Text>
           </Text>
 
           {/* One hidden input drives the 6 visible boxes */}
@@ -126,9 +149,9 @@ export default function VerifyEmailScreen() {
 
           <Button title="Verify & create account" icon="checkmark" loading={busy} disabled={code.length !== LENGTH} onPress={() => submit()} style={{ marginTop: 18, alignSelf: 'stretch' }} />
 
-          <Pressable onPress={resend} disabled={cooldown > 0} style={{ marginTop: 16 }}>
-            <Text style={[styles.resend, cooldown > 0 && { color: COLORS.muted }]}>
-              {cooldown > 0 ? `Resend code in ${cooldown}s` : 'Resend code'}
+          <Pressable onPress={resend} disabled={cooldown > 0 || resending} style={{ marginTop: 16 }}>
+            <Text style={[styles.resend, (cooldown > 0 || resending) && { color: COLORS.muted }]}>
+              {resending ? 'Sending...' : cooldown > 0 ? `Resend code in ${cooldown}s` : 'Resend code'}
             </Text>
           </Pressable>
         </View>

@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Image,
   KeyboardAvoidingView,
   Platform,
@@ -17,6 +16,8 @@ import { useRouter } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
+import { appAlert } from '../../lib/alert';
+import { useRequireRole } from '../../lib/guards';
 import { BARANGAYS, CATS, PAY } from '../../lib/constants';
 import { Store } from '../../lib/data';
 import { canManageProducts, getMyStore, PERMITS, saveStore, uploadStoreImage } from '../../lib/seller';
@@ -26,20 +27,68 @@ import { COLORS, FONTS, RADIUS } from '../../lib/theme';
 
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
-async function pickImage(): Promise<string | null> {
-  const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-  if (!perm.granted) {
-    Alert.alert('Permission needed', 'Allow photo access to upload images.');
+function isValidPhContact(raw: string): boolean {
+  const cleaned = raw.replace(/[\s\-()]/g, '');
+  return /^(\+?639\d{9}|09\d{9}|0\d{1,2}\d{7,8})$/.test(cleaned);
+}
+
+async function pickImageFrom(useCamera: boolean): Promise<string | null> {
+  try {
+    const perm = useCamera
+      ? await ImagePicker.requestCameraPermissionsAsync()
+      : await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!perm.granted) {
+      appAlert(
+        'Permission needed',
+        useCamera
+          ? 'Allow camera access to take a photo.'
+          : 'Allow photo access to upload images.'
+      );
+      return null;
+    }
+    const res = useCamera
+      ? await ImagePicker.launchCameraAsync({ quality: 0.9 })
+      : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.9 });
+    return res.canceled || !res.assets?.[0] ? null : res.assets[0].uri;
+  } catch (e: any) {
+    appAlert('Could not select photo', e?.message || 'Please try again.');
     return null;
   }
-  const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.9 });
-  return res.canceled ? null : res.assets[0].uri;
+}
+
+function chooseImageSource(onPicked: (uri: string) => void) {
+  if (Platform.OS === 'web') {
+    pickImageFrom(false).then((uri) => {
+      if (uri) onPicked(uri);
+    });
+    return;
+  }
+  appAlert('Upload photo', 'Choose where to get the photo from.', [
+    { text: 'Cancel', style: 'cancel' },
+    {
+      text: 'Camera',
+      onPress: () => {
+        pickImageFrom(true).then((uri) => {
+          if (uri) onPicked(uri);
+        });
+      },
+    },
+    {
+      text: 'Gallery',
+      onPress: () => {
+        pickImageFrom(false).then((uri) => {
+          if (uri) onPicked(uri);
+        });
+      },
+    },
+  ]);
 }
 
 export default function StoreSetupScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { session } = useAuth();
+  const { allowed, checking } = useRequireRole('business_owner');
 
   const [existing, setExisting] = useState<(Store & Record<string, any>) | null>(null);
   const [loading, setLoading] = useState(true);
@@ -62,41 +111,56 @@ export default function StoreSetupScreen() {
   const [permits, setPermits] = useState<Record<string, { uri: string; local: boolean } | null>>({});
 
   useEffect(() => {
+    let active = true;
     (async () => {
-      if (!session?.user?.id) return;
-      const s = await getMyStore(session.user.id);
-      if (s) {
-        setExisting(s);
-        setBusinessName(s.business_name || '');
-        setCategory(s.trade_category || '');
-        setProprietor(s.proprietor_name || '');
-        setDescription(s.description || '');
-        setContact(s.contact_number || '');
-        setBarangay(s.barangay || '');
-        setPurok(s.purok || '');
-        setLandmark(s.landmark_reference || '');
-        setLat(s.lat ?? null);
-        setLng(s.lng ?? null);
-        setOpenTime((s.open_time || '07:00').slice(0, 5));
-        setCloseTime((s.close_time || '19:00').slice(0, 5));
-        setPayments(Array.isArray(s.accepted_payments) && s.accepted_payments.length ? s.accepted_payments : ['CASH']);
-        if (s.storefront_image_url) setStorefront({ uri: s.storefront_image_url, local: false });
-        const p: Record<string, { uri: string; local: boolean } | null> = {};
-        PERMITS.forEach((pm) => {
-          const url = s[pm.column] as string | null | undefined;
-          p[pm.type] = url ? { uri: url, local: false } : null;
-        });
-        setPermits(p);
+      if (!allowed || !session?.user?.id) {
+        if (active) setLoading(false);
+        return;
       }
-      setLoading(false);
+      try {
+        const s = await getMyStore(session.user.id);
+        if (!active) return;
+        if (s) {
+          setExisting(s);
+          setBusinessName(s.business_name || '');
+          setCategory(s.trade_category || '');
+          setProprietor(s.proprietor_name || '');
+          setDescription(s.description || '');
+          setContact(s.contact_number || '');
+          setBarangay(s.barangay || '');
+          setPurok(s.purok || '');
+          setLandmark(s.landmark_reference || '');
+          setLat(s.lat ?? null);
+          setLng(s.lng ?? null);
+          setOpenTime((s.open_time || '07:00').slice(0, 5));
+          setCloseTime((s.close_time || '19:00').slice(0, 5));
+          setPayments(
+            Array.isArray(s.accepted_payments) && s.accepted_payments.length
+              ? s.accepted_payments
+              : ['CASH']
+          );
+          if (s.storefront_image_url) setStorefront({ uri: s.storefront_image_url, local: false });
+          const p: Record<string, { uri: string; local: boolean } | null> = {};
+          PERMITS.forEach((pm) => {
+            const url = s[pm.column] as string | null | undefined;
+            p[pm.type] = url ? { uri: url, local: false } : null;
+          });
+          setPermits(p);
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
     })();
-  }, [session?.user?.id]);
+    return () => {
+      active = false;
+    };
+  }, [allowed, session?.user?.id]);
 
   const togglePayment = (key: string) =>
     setPayments((prev) => (prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]));
 
   const handleSubmit = async () => {
-    if (!session?.user?.id) return;
+    if (!session?.user?.id || saving) return;
     const missing: string[] = [];
     if (!businessName.trim()) missing.push('business name');
     if (!category) missing.push('category');
@@ -107,23 +171,28 @@ export default function StoreSetupScreen() {
     if (lat == null || lng == null) missing.push('map location');
     if (!payments.length) missing.push('payment method');
     if (missing.length) {
-      Alert.alert('Missing details', `Please add: ${missing.join(', ')}.`);
+      appAlert('Missing details', `Please add: ${missing.join(', ')}.`);
+      return;
+    }
+    if (!isValidPhContact(contact.trim())) {
+      appAlert('Check contact number', 'Enter a valid Philippine mobile (e.g. 09XX XXX XXXX) or landline number.');
       return;
     }
     if (!TIME_RE.test(openTime) || !TIME_RE.test(closeTime)) {
-      Alert.alert('Check your hours', 'Use 24-hour format like 07:00 and 19:00.');
+      appAlert('Check your hours', 'Use 24-hour format like 07:00 and 19:00.');
       return;
     }
     const missingPermits = PERMITS.filter((pm) => !permits[pm.type]);
-    if (!existing && missingPermits.length) {
-      Alert.alert('Permits required', `Please upload: ${missingPermits.map((p) => p.label).join(', ')}.`);
+    if (missingPermits.length) {
+      appAlert('Permits required', `Please upload: ${missingPermits.map((p) => p.label).join(', ')}.`);
       return;
     }
 
     setSaving(true);
     try {
       const uid = session.user.id;
-      let storefrontUrl = storefront && !storefront.local ? storefront.uri : existing?.storefront_image_url || null;
+      let storefrontUrl =
+        storefront && !storefront.local ? storefront.uri : existing?.storefront_image_url || null;
       if (storefront?.local) storefrontUrl = await uploadStoreImage(uid, storefront.uri, 'storefront');
 
       const permitCols: Record<string, string | null> = {};
@@ -133,7 +202,7 @@ export default function StoreSetupScreen() {
         else permitCols[pm.column] = v?.uri || existing?.[pm.column] || null;
       }
 
-      const { isApprovedUpdate } = await saveStore(uid, existing, {
+      const { isApprovedUpdate, approvalStatus } = await saveStore(uid, existing, {
         business_name: businessName.trim(),
         trade_category: category,
         proprietor_name: proprietor.trim(),
@@ -151,21 +220,34 @@ export default function StoreSetupScreen() {
         ...permitCols,
       });
 
-      Alert.alert(
-        isApprovedUpdate ? 'Store updated' : 'Submitted for review',
-        isApprovedUpdate
-          ? 'Your changes are saved. Your approval stays active.'
-          : 'Admin will review your store within 3–5 business days.',
-        [{ text: 'OK', onPress: () => router.back() }]
-      );
+      const title = isApprovedUpdate
+        ? 'Store updated'
+        : approvalStatus === 'REJECTED'
+          ? 'Changes saved'
+          : 'Submitted for review';
+      const body = isApprovedUpdate
+        ? 'Your changes are saved. Your approval stays active.'
+        : approvalStatus === 'REJECTED'
+          ? 'Your details were saved. To trigger a new admin review, replace any rejected permit image above.'
+          : 'Your store details and permits have been submitted. Admin reviews submissions within 3–5 business days.';
+
+      appAlert(title, body, [
+        {
+          text: 'OK',
+          onPress: () => {
+            if (router.canGoBack()) router.back();
+            else router.replace('/(tabs)/store');
+          },
+        },
+      ]);
     } catch (e: any) {
-      Alert.alert('Could not save store', e?.message || 'Please try again.');
+      appAlert('Could not save store', e?.message || 'Please try again.');
     } finally {
       setSaving(false);
     }
   };
 
-  if (loading) {
+  if (checking || loading) {
     return (
       <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
         <ActivityIndicator size="large" color={COLORS.primary} />
@@ -173,20 +255,26 @@ export default function StoreSetupScreen() {
     );
   }
 
+  if (!allowed) return null;
+
   const approved = canManageProducts(existing);
 
   return (
     <View style={styles.screen}>
       <StatusBar style="dark" />
-      <ScreenHeader title={existing ? 'Edit store' : 'Set up your store'} subtitle={existing ? existing.trn_code : 'Admin reviews new stores in 3–5 days'} />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <ScreenHeader
+        title={existing ? 'Edit store' : 'Set up your store'}
+        subtitle={existing ? existing.trn_code : 'Admin reviews new stores in 3–5 days'}
+        fallbackHref="/(tabs)/store"
+      />
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
         <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 120 }} keyboardShouldPersistTaps="handled">
           <SectionLabel>Storefront photo</SectionLabel>
           <Pressable
-            onPress={async () => {
-              const uri = await pickImage();
-              if (uri) setStorefront({ uri, local: true });
-            }}
+            onPress={() => chooseImageSource((uri) => setStorefront({ uri, local: true }))}
             style={styles.cover}
           >
             {storefront ? (
@@ -280,10 +368,11 @@ export default function StoreSetupScreen() {
                     title={v ? 'Replace' : 'Upload'}
                     variant="soft"
                     small
-                    onPress={async () => {
-                      const uri = await pickImage();
-                      if (uri) setPermits((prev) => ({ ...prev, [pm.type]: { uri, local: true } }));
-                    }}
+                    onPress={() =>
+                      chooseImageSource((uri) =>
+                        setPermits((prev) => ({ ...prev, [pm.type]: { uri, local: true } }))
+                      )
+                    }
                   />
                 </View>
               );

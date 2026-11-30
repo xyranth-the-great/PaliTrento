@@ -88,15 +88,19 @@ android {
     compileSdk rootProject.ext.compileSdkVersion
 
     namespace 'com.palitrento.mobile'
-    externalNativeBuild {
-        cmake {
-            buildStagingDirectory file("C:/pt-cxx")
+    if (org.gradle.internal.os.OperatingSystem.current().isWindows()) {
+        externalNativeBuild {
+            cmake {
+                buildStagingDirectory file("C:/pt-cxx")
+            }
         }
     }
     defaultConfig {
-        externalNativeBuild {
-            cmake {
-                arguments "-DCMAKE_PROJECT_INCLUDE=${project.rootDir.absolutePath.replace('\\', '/')}/short-paths.cmake"
+        if (org.gradle.internal.os.OperatingSystem.current().isWindows()) {
+            externalNativeBuild {
+                cmake {
+                    arguments "-DCMAKE_PROJECT_INCLUDE=${project.rootDir.absolutePath.replace('\\', '/')}/short-paths.cmake"
+                }
             }
         }
         applicationId 'com.palitrento.mobile'
@@ -107,6 +111,12 @@ android {
 
         buildConfigField "String", "REACT_NATIVE_RELEASE_LEVEL", "\"${findProperty('reactNativeReleaseLevel') ?: 'stable'}\""
     }
+    def releaseStoreFile = findProperty('PALITRENTO_UPLOAD_STORE_FILE') ?: System.getenv('PALITRENTO_UPLOAD_STORE_FILE')
+    def releaseStorePassword = findProperty('PALITRENTO_UPLOAD_STORE_PASSWORD') ?: System.getenv('PALITRENTO_UPLOAD_STORE_PASSWORD')
+    def releaseKeyAlias = findProperty('PALITRENTO_UPLOAD_KEY_ALIAS') ?: System.getenv('PALITRENTO_UPLOAD_KEY_ALIAS')
+    def releaseKeyPassword = findProperty('PALITRENTO_UPLOAD_KEY_PASSWORD') ?: System.getenv('PALITRENTO_UPLOAD_KEY_PASSWORD')
+    def hasReleaseKeystore = releaseStoreFile && file(releaseStoreFile).exists() && releaseStorePassword && releaseKeyAlias && releaseKeyPassword
+
     signingConfigs {
         debug {
             storeFile file('debug.keystore')
@@ -114,15 +124,27 @@ android {
             keyAlias 'androiddebugkey'
             keyPassword 'android'
         }
+        if (hasReleaseKeystore) {
+            release {
+                storeFile file(releaseStoreFile)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
     }
     buildTypes {
         debug {
             signingConfig signingConfigs.debug
         }
         release {
-            // Caution! In production, you need to generate your own keystore file.
-            // see https://reactnative.dev/docs/signed-apk-android.
-            signingConfig signingConfigs.debug
+            // Configure PALITRENTO_UPLOAD_* properties/env vars for Play Store production signing.
+            if (hasReleaseKeystore) {
+                signingConfig signingConfigs.release
+            } else {
+                logger.warn("PALITRENTO_UPLOAD_* keystore not configured; signing release build with debug keystore for local testing only.")
+                signingConfig signingConfigs.debug
+            }
             def enableShrinkResources = findProperty('android.enableShrinkResourcesInReleaseBuilds') ?: 'false'
             shrinkResources enableShrinkResources.toBoolean()
             minifyEnabled enableMinifyInReleaseBuilds
@@ -194,7 +216,7 @@ dependencies {
 // Auto-enable Firebase Cloud Messaging (FCM) whenever google-services.json is placed in the mobile project root or android\app
 def rootGoogleServices = file("${projectRoot}/google-services.json")
 def appGoogleServices = file("google-services.json")
-if (rootGoogleServices.exists()) {
+if (rootGoogleServices.exists() && (!appGoogleServices.exists() || !java.util.Arrays.equals(appGoogleServices.bytes, rootGoogleServices.bytes))) {
     appGoogleServices.bytes = rootGoogleServices.bytes
 }
 if (appGoogleServices.exists()) {

@@ -23,7 +23,7 @@ import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
 export default function LoginScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { signInWithEmail, signInWithGoogle, oauthError, clearOAuthError } = useAuth();
+  const { signInWithEmail, signInWithGoogle, oauthError, clearOAuthError, restriction } = useAuth();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -33,8 +33,10 @@ export default function LoginScreen() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const visibleError = errorMsg || oauthError;
+  const anyBusy = busy || googleBusy;
 
   const handleLogin = async () => {
+    if (anyBusy) return;
     setErrorMsg(null);
     clearOAuthError();
     if (!email.trim() || !password) {
@@ -42,36 +44,46 @@ export default function LoginScreen() {
       return;
     }
     setBusy(true);
-    const { error, restricted } = await signInWithEmail(email, password);
-    setBusy(false);
-    if (restricted) {
-      router.push({ pathname: '/auth-status', params: { email: email.trim().toLowerCase() } });
-    } else if (error) {
-      setErrorMsg(error.toLowerCase().includes('invalid login') ? 'Incorrect email or password.' : error);
-    } else {
-      router.replace('/(tabs)');
+    try {
+      const { error, restricted } = await signInWithEmail(email, password);
+      if (restricted) {
+        // RootNavigator auto-routes when AuthContext sets forcedRestriction; only push if Supabase rejected pre-session
+        if (!restriction) {
+          router.replace({ pathname: '/auth-status', params: { email: email.trim().toLowerCase() } });
+        }
+      } else if (error) {
+        setErrorMsg(error.toLowerCase().includes('invalid login') ? 'Incorrect email or password.' : error);
+      } else {
+        router.replace('/(tabs)');
+      }
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleGoogle = async () => {
+    if (anyBusy) return;
     setErrorMsg(null);
     clearOAuthError();
     setGoogleBusy(true);
-    const { error, restricted, signedIn, needsRoleChoice } = await signInWithGoogle();
-    setGoogleBusy(false);
-    if (restricted) {
-      router.push('/auth-status');
-    } else if (error) {
-      setErrorMsg(error);
-    } else if (signedIn) {
-      router.replace(needsRoleChoice ? '/choose-role' : '/(tabs)');
+    try {
+      const { error, restricted, signedIn, needsRoleChoice } = await signInWithGoogle();
+      if (restricted) {
+        if (!restriction) router.replace('/auth-status');
+      } else if (error) {
+        setErrorMsg(error);
+      } else if (signedIn) {
+        router.replace(needsRoleChoice ? '/choose-role' : '/(tabs)');
+      }
+    } finally {
+      setGoogleBusy(false);
     }
   };
 
   return (
     <KeyboardAvoidingView
       style={styles.flex}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <StatusBar style="light" />
       <ScrollView
@@ -153,8 +165,8 @@ export default function LoginScreen() {
 
           <Pressable
             onPress={handleLogin}
-            disabled={busy}
-            style={({ pressed }) => [styles.primaryBtn, (pressed || busy) && styles.btnPressed]}
+            disabled={anyBusy}
+            style={({ pressed }) => [styles.primaryBtn, (pressed || anyBusy) && styles.btnPressed]}
           >
             {busy ? (
               <ActivityIndicator color={COLORS.white} />
@@ -171,8 +183,8 @@ export default function LoginScreen() {
 
           <Pressable
             onPress={handleGoogle}
-            disabled={googleBusy}
-            style={({ pressed }) => [styles.googleBtn, pressed && styles.btnPressed]}
+            disabled={anyBusy}
+            style={({ pressed }) => [styles.googleBtn, (pressed || anyBusy) && styles.btnPressed]}
           >
             {googleBusy ? (
               <ActivityIndicator color={COLORS.ink} />

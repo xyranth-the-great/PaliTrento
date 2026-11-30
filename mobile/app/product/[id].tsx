@@ -1,15 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
-  Dimensions,
   FlatList,
   Image,
+  KeyboardAvoidingView,
+  NativeScrollEvent,
+  NativeSyntheticEvent,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
@@ -18,6 +21,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
+import { appAlert } from '../../lib/alert';
 import { ProductCard } from '../../components/ProductCard';
 import {
   FirePriceUnderline,
@@ -28,7 +32,7 @@ import {
   PremiumChromePill,
   PremiumGoldFrame,
 } from '../../components/effects';
-import { CATS, getSrpStatus, PAY, peso, UNITS } from '../../lib/constants';
+import { CATS, formatUnitLabel, getSrpStatus, PAY, peso, PRODUCT_CATEGORY_LABELS, UNITS } from '../../lib/constants';
 import {
   getProductById,
   getProductImages,
@@ -39,12 +43,11 @@ import {
 import { supabase } from '../../lib/supabase';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
 
-const { width } = Dimensions.get('window');
-
 export default function ProductDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
   const { session } = useAuth();
 
   const [product, setProduct] = useState<Product | null>(null);
@@ -56,35 +59,49 @@ export default function ProductDetailScreen() {
   const [paymentMethod, setPaymentMethod] = useState('CASH');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [photoIdx, setPhotoIdx] = useState(0);
+
+  const safeBack = () => (router.canGoBack() ? router.back() : router.replace('/(tabs)'));
 
   useEffect(() => {
     let active = true;
     (async () => {
-      if (!id) {
+      if (!id || !session?.user?.id) {
         setLoading(false);
         return;
       }
       setLoading(true);
+      setQty(1);
+      setNotes('');
+      setPhotoIdx(0);
       setRelated([]);
-      const res = await getProductById(String(id), session?.user?.id);
-      if (!active) return;
-      if (res) {
-        setProduct(res.product);
-        setStore(res.store);
-        const accepted = res.store.accepted_payments || ['CASH'];
-        if (accepted.length > 0) setPaymentMethod(accepted[0]);
-        setLoading(false);
+      try {
+        const res = await getProductById(String(id), session.user.id);
+        if (!active) return;
+        if (res) {
+          setProduct(res.product);
+          setStore(res.store);
+          const accepted = res.store.accepted_payments || ['CASH'];
+          if (accepted.length > 0) setPaymentMethod(accepted[0]);
+          setLoading(false);
 
-        // Load "You may also like" in the background so main view renders fast
-        const rel = await getRelatedProducts(res.product, Boolean(res.store.is_premium));
-        if (active) {
-          setRelated(rel.products);
-          setRelatedStores(rel.storeMap);
+          // Load "You may also like" in the background so main view renders fast
+          const rel = await getRelatedProducts(res.product, Boolean(res.store.is_premium));
+          if (active) {
+            setRelated(rel.products);
+            setRelatedStores(rel.storeMap);
+          }
+        } else {
+          setProduct(null);
+          setStore(null);
+          setLoading(false);
         }
-      } else {
-        setProduct(null);
-        setStore(null);
-        setLoading(false);
+      } catch {
+        if (active) {
+          setProduct(null);
+          setStore(null);
+          setLoading(false);
+        }
       }
     })();
     return () => {
@@ -108,7 +125,7 @@ export default function ProductDetailScreen() {
         <Text style={styles.notFoundSub}>
           This listing may have been removed or locked by the seller.
         </Text>
-        <Pressable onPress={() => router.back()} style={styles.backPill}>
+        <Pressable onPress={safeBack} style={styles.backPill}>
           <Text style={styles.backPillText}>Go back</Text>
         </Pressable>
       </View>
@@ -118,6 +135,9 @@ export default function ProductDetailScreen() {
   const images = getProductImages(product);
   const srp = getSrpStatus(product);
   const unit = UNITS[product.unit] || product.unit || 'pc';
+  const unitDisplay = formatUnitLabel(product.unit);
+  const categoryDisplay =
+    PRODUCT_CATEGORY_LABELS[product.category] || CATS[product.category] || product.category;
   const maxQty = product.quantity != null ? Math.max(1, Number(product.quantity)) : 99;
   const acceptedPayments =
     Array.isArray(store.accepted_payments) && store.accepted_payments.length > 0
@@ -131,10 +151,18 @@ export default function ProductDetailScreen() {
     (store.verification_status === 'VERIFIED' || store.approval_status === 'APPROVED');
   const total = Number(product.current_price) * qty;
   const showcase = getProductShowcaseTheme(product);
-  const showcaseImgW = width - 52;
+  const galleryH = Math.round(width * 0.85);
+  const showcaseImgW = Math.max(200, width - 52);
   const showcaseImgH = Math.round(showcaseImgW * 0.96);
 
+  const handleGalleryScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    if (!width) return;
+    const next = Math.round(e.nativeEvent.contentOffset.x / width);
+    if (next >= 0 && next < images.length) setPhotoIdx(next);
+  };
+
   const handleReserve = async () => {
+    if (submitting) return;
     if (!session?.user?.id) {
       router.push('/(auth)/login');
       return;
@@ -152,28 +180,32 @@ export default function ProductDetailScreen() {
         status: 'PENDING',
       });
       if (error) throw error;
-      Alert.alert(
+      appAlert(
         'Reserved for pickup!',
         `${qty} × ${product.name} (${peso(total)}) has been sent to ${store.business_name}.`,
         [{ text: 'View My Orders', onPress: () => router.replace('/(tabs)/orders') }]
       );
     } catch (e: any) {
-      Alert.alert('Could not reserve', e?.message || 'Please try again.');
+      appAlert('Could not reserve', e?.message || 'Please try again.');
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <View style={styles.screen}>
+    <KeyboardAvoidingView
+      style={styles.screen}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+    >
       <StatusBar style="light" />
       <ScrollView
         showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ paddingBottom: (!isOwnProduct && !outOfStock ? 110 : 32) + insets.bottom }}
       >
         {/* Image Gallery or Custom Collector Showcase Stage */}
         {showcase ? (
-          <View style={styles.showcaseStage}>
+          <View style={[styles.showcaseStage, { width }]}>
             <LinearGradient
               colors={
                 showcase === 'fire'
@@ -283,7 +315,7 @@ export default function ProductDetailScreen() {
             </View>
 
             <Pressable
-              onPress={() => router.back()}
+              onPress={safeBack}
               style={[styles.floatingBack, { top: insets.top + 10 }]}
               accessibilityLabel="Back"
             >
@@ -303,7 +335,7 @@ export default function ProductDetailScreen() {
             )}
           </View>
         ) : (
-          <View style={styles.galleryWrap}>
+          <View style={[styles.galleryWrap, { width, height: galleryH }]}>
             {images.length > 0 ? (
               <FlatList
                 data={images}
@@ -311,15 +343,25 @@ export default function ProductDetailScreen() {
                 horizontal
                 pagingEnabled
                 showsHorizontalScrollIndicator={false}
-                renderItem={({ item }) => <Image source={{ uri: item }} style={styles.galleryImg} />}
+                onMomentumScrollEnd={handleGalleryScroll}
+                renderItem={({ item }) => (
+                  <Image source={{ uri: item }} style={[styles.galleryImg, { width, height: galleryH }]} />
+                )}
               />
             ) : (
-              <View style={[styles.galleryImg, styles.galleryPlaceholder]}>
+              <View style={[styles.galleryPlaceholder, { width, height: galleryH }]}>
                 <Ionicons name="basket-outline" size={56} color={COLORS.primary} />
               </View>
             )}
+            {images.length > 1 && (
+              <View style={styles.photoCounterPill}>
+                <Text style={styles.photoCounterText}>
+                  {photoIdx + 1} / {images.length}
+                </Text>
+              </View>
+            )}
             <Pressable
-              onPress={() => router.back()}
+              onPress={safeBack}
               style={[styles.floatingBack, { top: insets.top + 10 }]}
               accessibilityLabel="Back"
             >
@@ -344,7 +386,7 @@ export default function ProductDetailScreen() {
         <View style={styles.card}>
           <View style={styles.metaTopRow}>
             <Text style={styles.catMeta}>
-              {CATS[product.category] || product.category} • per {unit}
+              {categoryDisplay} • {unitDisplay}
             </Text>
             {store.is_premium && <PremiumChromePill size="sm" label="Premium" />}
           </View>
@@ -561,7 +603,7 @@ export default function ProductDetailScreen() {
           zIndex: 10,
         }}
       />
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -590,10 +632,19 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   backPillText: { color: COLORS.white, fontFamily: FONTS.bold },
-  galleryWrap: { width, height: width * 0.85, position: 'relative' },
-  galleryImg: { width, height: width * 0.85, resizeMode: 'cover' },
+  galleryWrap: { position: 'relative' },
+  galleryImg: { resizeMode: 'cover' },
+  photoCounterPill: {
+    position: 'absolute',
+    right: 14,
+    bottom: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: RADIUS.pill,
+    backgroundColor: 'rgba(20, 29, 23, 0.72)',
+  },
+  photoCounterText: { fontSize: 11, fontFamily: FONTS.bold, color: COLORS.white },
   showcaseStage: {
-    width,
     position: 'relative',
     overflow: 'visible',
   },
@@ -812,8 +863,8 @@ const styles = StyleSheet.create({
     letterSpacing: -0.3,
   },
   relatedSub: { fontSize: 12, fontFamily: FONTS.medium, color: COLORS.muted, marginTop: 2, marginBottom: 12 },
-  relatedGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, overflow: 'visible', paddingTop: 6 },
-  relatedItem: { width: '48%', overflow: 'visible' },
+  relatedGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, overflow: 'visible', paddingTop: 6 },
+  relatedItem: { flexBasis: '47%', flexGrow: 1, maxWidth: '49%', overflow: 'visible' },
   bottomBar: {
     position: 'absolute',
     left: 0,

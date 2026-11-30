@@ -1,7 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Image,
   KeyboardAvoidingView,
   Platform,
@@ -17,6 +16,7 @@ import { useLocalSearchParams } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
+import { appAlert } from '../lib/alert';
 import { BARANGAYS } from '../lib/constants';
 import { removeUserAvatar, uploadUserAvatar } from '../lib/seller';
 import { supabase } from '../lib/supabase';
@@ -68,6 +68,23 @@ export default function SettingsScreen() {
   const [showBarangays, setShowBarangays] = useState(false);
   const [saving, setSaving] = useState(false);
   const [avatarBusy, setAvatarBusy] = useState(false);
+  const nameDirtyRef = useRef(false);
+  const barangayDirtyRef = useRef(false);
+  const lastUserIdRef = useRef<string | undefined>(userId);
+
+  useEffect(() => {
+    if (lastUserIdRef.current !== userId) {
+      lastUserIdRef.current = userId;
+      nameDirtyRef.current = false;
+      barangayDirtyRef.current = false;
+    }
+    if (!nameDirtyRef.current) {
+      setFullName(profile?.full_name || session?.user?.user_metadata?.full_name || '');
+    }
+    if (!barangayDirtyRef.current) {
+      setBarangay(profile?.barangay || BARANGAYS[7]);
+    }
+  }, [userId, profile?.full_name, profile?.barangay, session?.user?.user_metadata?.full_name]);
 
   useEffect(() => {
     const t = params.tab;
@@ -89,39 +106,39 @@ export default function SettingsScreen() {
     .join('');
 
   const handlePickAvatar = async (useCamera: boolean) => {
-    if (!userId) return;
-    const perm = useCamera
-      ? await ImagePicker.requestCameraPermissionsAsync()
-      : await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) {
-      Alert.alert('Permission needed', 'Allow photo access to update your profile picture.');
-      return;
-    }
-    const res = useCamera
-      ? await ImagePicker.launchCameraAsync({ allowsEditing: true, aspect: [1, 1], quality: 0.9 })
-      : await ImagePicker.launchImageLibraryAsync({
-          mediaTypes: ['images'],
-          allowsEditing: true,
-          aspect: [1, 1],
-          quality: 0.9,
-        });
-    if (res.canceled || !res.assets[0]) return;
-
+    if (!userId || avatarBusy) return;
     setAvatarBusy(true);
     try {
+      const perm = useCamera
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        appAlert('Permission needed', 'Allow photo access to update your profile picture.');
+        return;
+      }
+      const res = useCamera
+        ? await ImagePicker.launchCameraAsync({ allowsEditing: true, aspect: [1, 1], quality: 0.9 })
+        : await ImagePicker.launchImageLibraryAsync({
+            mediaTypes: ['images'],
+            allowsEditing: true,
+            aspect: [1, 1],
+            quality: 0.9,
+          });
+      if (res.canceled || !res.assets?.[0]) return;
+
       await uploadUserAvatar(userId, res.assets[0].uri, profile?.avatar_url);
       await refreshProfile();
-      Alert.alert('Photo updated', 'Your profile picture has been saved.');
+      appAlert('Photo updated', 'Your profile picture has been saved.');
     } catch (e: any) {
-      Alert.alert('Upload failed', e?.message || 'Could not update profile picture.');
+      appAlert('Upload failed', e?.message || 'Could not update profile picture.');
     } finally {
       setAvatarBusy(false);
     }
   };
 
   const handleRemoveAvatar = () => {
-    if (!userId || !profile?.avatar_url) return;
-    Alert.alert('Remove profile photo?', 'Your avatar will revert to your initials.', [
+    if (!userId || !profile?.avatar_url || avatarBusy) return;
+    appAlert('Remove profile photo?', 'Your avatar will revert to your initials.', [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Remove',
@@ -132,7 +149,7 @@ export default function SettingsScreen() {
             await removeUserAvatar(userId, profile.avatar_url);
             await refreshProfile();
           } catch (e: any) {
-            Alert.alert('Could not remove photo', e?.message || 'Please try again.');
+            appAlert('Could not remove photo', e?.message || 'Please try again.');
           } finally {
             setAvatarBusy(false);
           }
@@ -142,34 +159,42 @@ export default function SettingsScreen() {
   };
 
   const saveProfile = async () => {
-    if (!userId) return;
+    if (!userId || saving) return;
     if (!fullName.trim()) {
-      Alert.alert('Required', 'Please enter your full name.');
+      appAlert('Required', 'Please enter your full name.');
       return;
     }
     setSaving(true);
-    const { error } = await supabase
-      .from('profiles')
-      .update({ full_name: fullName.trim(), barangay })
-      .eq('id', userId);
-    setSaving(false);
-    if (error) {
-      Alert.alert('Update failed', error.message);
-    } else {
+    try {
+      const { error } = await supabase
+        .from('profiles')
+        .update({ full_name: fullName.trim(), barangay })
+        .eq('id', userId);
+      if (error) {
+        appAlert('Update failed', error.message);
+        return;
+      }
+      nameDirtyRef.current = false;
+      barangayDirtyRef.current = false;
       await refreshProfile();
-      Alert.alert('Saved', 'Your profile has been updated.');
+      appAlert('Saved', 'Your profile has been updated.');
+    } catch (e: any) {
+      appAlert('Update failed', e?.message || 'Could not save your profile right now.');
+    } finally {
+      setSaving(false);
     }
   };
 
   return (
     <KeyboardAvoidingView
       style={styles.screen}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <StatusBar style="dark" />
       <ScreenHeader
         title="Settings"
         subtitle="Account, alerts, privacy & security"
+        fallbackHref="/(tabs)/account"
       />
 
       {/* Horizontal Settings Tab Strip */}
@@ -284,24 +309,27 @@ export default function SettingsScreen() {
                 label="Full name"
                 required
                 value={fullName}
-                onChangeText={setFullName}
+                onChangeText={(v) => {
+                  nameDirtyRef.current = true;
+                  setFullName(v);
+                }}
                 placeholder="Your full name"
               />
 
-              <View style={styles.readonlyRow}>
-                <View style={{ flex: 1 }}>
+              <View style={styles.readonlyStack}>
+                <View>
                   <Text style={styles.label}>Email</Text>
                   <View style={styles.readonlyBox}>
-                    <Text style={styles.readonlyText} numberOfLines={1}>
+                    <Text style={styles.readonlyText} selectable>
                       {email || '—'}
                     </Text>
                   </View>
                 </View>
-                <View style={{ width: 120 }}>
+                <View>
                   <Text style={styles.label}>Role</Text>
                   <View style={styles.readonlyBox}>
-                    <Text style={[styles.readonlyText, { textTransform: 'capitalize' }]} numberOfLines={1}>
-                      {String(role).replace('_', ' ')}
+                    <Text style={[styles.readonlyText, { textTransform: 'capitalize' }]}>
+                      {String(role).replace(/_/g, ' ')}
                     </Text>
                   </View>
                 </View>
@@ -328,6 +356,7 @@ export default function SettingsScreen() {
                       label={b}
                       active={barangay === b}
                       onPress={() => {
+                        barangayDirtyRef.current = true;
                         setBarangay(b);
                         setShowBarangays(false);
                       }}
@@ -424,14 +453,15 @@ const styles = StyleSheet.create({
   avatarHint: { fontSize: 11.5, fontFamily: FONTS.medium, color: COLORS.muted, lineHeight: 16 },
   avatarBtns: { flexDirection: 'row', gap: 8 },
   removePhotoLink: { fontSize: 12, fontFamily: FONTS.bold, color: COLORS.bad },
-  readonlyRow: { flexDirection: 'row', gap: 10, marginBottom: 12 },
+  readonlyStack: { gap: 10, marginBottom: 12 },
   readonlyBox: {
-    height: 44,
+    minHeight: 44,
     borderRadius: RADIUS.sm,
     backgroundColor: COLORS.mutedBg,
     borderWidth: 1,
     borderColor: COLORS.line,
     paddingHorizontal: 12,
+    paddingVertical: 10,
     justifyContent: 'center',
   },
   readonlyText: { fontSize: 13, fontFamily: FONTS.semibold, color: COLORS.muted },

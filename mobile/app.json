@@ -17,7 +17,9 @@
       "supportsTablet": false,
       "bundleIdentifier": "com.palitrento.mobile",
       "infoPlist": {
-        "NSLocationWhenInUseUsageDescription": "PaliTrento uses your location to show nearby stores in Trento."
+        "NSLocationWhenInUseUsageDescription": "PaliTrento uses your location to show nearby stores in Trento.",
+        "NSCameraUsageDescription": "PaliTrento uses your camera to take store, product, profile, and permit photos.",
+        "NSPhotoLibraryUsageDescription": "PaliTrento accesses your photo library so you can upload store, product, profile, and permit images."
       }
     },
     "android": {
@@ -53,7 +55,19 @@
           "locationWhenInUsePermission": "PaliTrento uses your location to show stores near you in Trento."
         }
       ],
-      "expo-notifications",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "PaliTrento accesses your photos to upload product, store, profile, and permit images.",
+          "cameraPermission": "PaliTrento uses your camera to capture product, store, profile, and permit photos."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#1B4329"
+        }
+      ],
       "expo-web-browser",
       "expo-font"
     ],

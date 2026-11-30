@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
+  AppState,
   Linking,
   Platform,
   StyleSheet,
@@ -10,12 +10,12 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { appAlert } from '../../lib/alert';
 import { DEFAULT_NOTIFICATION_PREFS, NotificationPreferences } from '../../lib/notifications';
 import { loadNotificationPrefs, saveNotificationPrefs } from '../../lib/settings';
 import {
   getPushPermissionStatus,
   PushPermissionState,
-  registerDevicePushToken,
   requestPushPermission,
   sendTestPushNotification,
   unregisterDevicePushToken,
@@ -59,17 +59,32 @@ export function NotificationsTab({ userId }: Props) {
     };
   }, [checkOsPermission, userId]);
 
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        checkOsPermission();
+      }
+    });
+    return () => sub.remove();
+  }, [checkOsPermission]);
+
+  const openOsSettings = () => {
+    Linking.openSettings().catch(() => {
+      appAlert('Settings unavailable', 'Please open your device Settings app to manage notification permissions.');
+    });
+  };
+
   const togglePush = async (nextVal: boolean) => {
     if (nextVal && Platform.OS !== 'web') {
       const nextPerm = await requestPushPermission();
       setOsPermission(nextPerm);
       if (nextPerm !== 'granted') {
-        Alert.alert(
+        appAlert(
           'Notification permission needed',
           'Enable notifications for PaliTrento in your device settings to receive alerts.',
           [
             { text: 'Cancel', style: 'cancel' },
-            { text: 'Open Settings', onPress: () => Linking.openSettings() },
+            { text: 'Open Settings', onPress: openOsSettings },
           ]
         );
         return;
@@ -79,33 +94,30 @@ export function NotificationsTab({ userId }: Props) {
   };
 
   const handleSave = async () => {
-    if (!userId) return;
+    if (!userId || saving) return;
     setSaving(true);
     try {
       await saveNotificationPrefs(userId, prefs);
-      if (Platform.OS !== 'web') {
-        if (prefs.push) {
-          await registerDevicePushToken(userId);
-        } else {
-          await unregisterDevicePushToken(userId);
-        }
+      if (Platform.OS !== 'web' && !prefs.push) {
+        await unregisterDevicePushToken(userId);
       }
       await Promise.all([refreshUnreadCount(), refreshPushRegistration(), checkOsPermission()]);
-      Alert.alert('Saved', 'Your notification preferences have been updated.');
+      appAlert('Saved', 'Your notification preferences have been updated.');
     } catch (e: any) {
-      Alert.alert('Could not save', e?.message || 'Please try again.');
+      appAlert('Could not save', e?.message || 'Please try again.');
     } finally {
       setSaving(false);
     }
   };
 
   const handleTestPush = async () => {
+    if (testingPush) return;
     setTestingPush(true);
     try {
       const res = await sendTestPushNotification();
       await checkOsPermission();
       if (!res.ok) {
-        Alert.alert('Could not send test alert', res.error || 'Check device notification permission.');
+        appAlert('Could not send test alert', res.error || 'Check device notification permission.');
       }
     } finally {
       setTestingPush(false);
@@ -114,11 +126,11 @@ export function NotificationsTab({ userId }: Props) {
 
   const fcmPill: { label: string; tone: Tone } =
     pushState.status === 'registered'
-      ? { label: 'Background FCM active', tone: 'ok' }
+      ? { label: 'Background push active', tone: 'ok' }
       : pushState.status === 'token_local_only'
-        ? { label: 'FCM token ready (run SQL)', tone: 'warn' }
+        ? { label: 'Syncing push status', tone: 'warn' }
         : pushState.status === 'firebase_not_configured'
-          ? { label: 'Local alerts ready • FCM pending Firebase', tone: 'info' }
+          ? { label: 'In-app alerts active', tone: 'info' }
           : pushState.status === 'web'
             ? { label: 'Web preview', tone: 'muted' }
             : { label: prefs.push ? 'Push enabled' : 'Push off', tone: prefs.push ? 'info' : 'muted' };
@@ -191,13 +203,13 @@ export function NotificationsTab({ userId }: Props) {
             <StatusPill label={fcmPill.label} tone={fcmPill.tone} />
           </View>
 
-          {pushState.token ? (
-            <Text style={styles.tokenText} numberOfLines={1}>
-              Device token: {pushState.token.slice(0, 24)}…
+          {pushState.status === 'registered' ? (
+            <Text style={styles.tokenText}>
+              This device is registered to receive background alerts.
             </Text>
           ) : pushState.status === 'firebase_not_configured' ? (
             <Text style={styles.tokenHint}>
-              Realtime & local Android alerts work now. Add Firebase google-services.json to enable background FCM while the app is closed.
+              In-app and local notifications are active while using PaliTrento.
             </Text>
           ) : null}
 
@@ -219,7 +231,7 @@ export function NotificationsTab({ userId }: Props) {
                 icon="settings-outline"
                 variant="outline"
                 small
-                onPress={() => Linking.openSettings()}
+                onPress={openOsSettings}
               />
             ) : null}
           </View>

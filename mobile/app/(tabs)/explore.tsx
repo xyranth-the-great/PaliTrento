@@ -20,7 +20,7 @@ import { StoreCard } from '../../components/StoreCard';
 import { ProductCard } from '../../components/ProductCard';
 import { SwipeTabContent } from '../../components/SwipeTabContent';
 import { FeaturedMarqueeCarousel, PremiumChromePill } from '../../components/effects';
-import { CATS, isStoreOpen } from '../../lib/constants';
+import { CATS, isStoreOpen, PRODUCT_CATEGORY_LABELS } from '../../lib/constants';
 import { LIST_PERF_PROPS, useReducedMotion } from '../../lib/perf';
 import {
   getFeaturedStores,
@@ -101,18 +101,23 @@ export default function ExploreScreen() {
   const [products, setProducts] = useState<Product[]>([]);
   const [rpcStores, setRpcStores] = useState<Store[] | null>(null);
   const [rpcProducts, setRpcProducts] = useState<Product[] | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
   const searchSeqRef = useRef(0);
 
   useEffect(() => {
-    if (params.q !== undefined) setQuery(params.q);
+    if (params.q !== undefined) {
+      setQuery(params.q);
+      if (params.cat === undefined) {
+        setSelectedStoreCat('');
+        setSelectedProdCat('');
+      }
+    }
     if (params.mode === 'products') {
       setMode('products');
       if (params.cat !== undefined) setSelectedProdCat(params.cat);
-    } else {
-      if (params.cat !== undefined) {
-        setMode('stores');
-        setSelectedStoreCat(params.cat);
-      }
+    } else if (params.cat !== undefined) {
+      setMode('stores');
+      setSelectedStoreCat(params.cat);
     }
   }, [params.q, params.cat, params.mode]);
 
@@ -186,6 +191,8 @@ export default function ExploreScreen() {
     const storeFilterActive = Boolean(q || selectedStoreCat || openOnly);
     const prodFilterActive = Boolean(q || selectedProdCat || cappedOnly || inStockOnly);
 
+    const seq = ++searchSeqRef.current;
+
     if (mode === 'stores' && !storeFilterActive) {
       setRpcStores(null);
       setSearching(false);
@@ -197,7 +204,10 @@ export default function ExploreScreen() {
       return;
     }
 
-    const seq = ++searchSeqRef.current;
+    // Clear stale RPC results while debouncing the new filter signature
+    if (mode === 'stores') setRpcStores(null);
+    else setRpcProducts(null);
+
     setSearching(true);
     const timer = setTimeout(async () => {
       if (mode === 'stores') {
@@ -222,7 +232,7 @@ export default function ExploreScreen() {
     }, 220);
 
     return () => clearTimeout(timer);
-  }, [cappedOnly, inStockOnly, mode, openOnly, query, selectedProdCat, selectedStoreCat]);
+  }, [cappedOnly, inStockOnly, mode, openOnly, query, refreshTick, selectedProdCat, selectedStoreCat]);
 
   const displayedStores = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -465,7 +475,9 @@ export default function ExploreScreen() {
                     onPress={() => setSelectedProdCat(active ? '' : cat)}
                     style={[styles.chip, active && styles.chipActive]}
                   >
-                    <Text style={[styles.chipText, active && styles.chipTextActive]}>{cat}</Text>
+                    <Text style={[styles.chipText, active && styles.chipTextActive]}>
+                      {PRODUCT_CATEGORY_LABELS[cat] || cat}
+                    </Text>
                   </Pressable>
                 );
               })}
@@ -513,7 +525,7 @@ export default function ExploreScreen() {
                       <FeaturedMarqueeCarousel
                         data={featuredStores}
                         keyExtractor={(item) => item.id}
-                        itemWidth={228}
+                        itemWidth={232}
                         gap={14}
                         speedPxPerSec={40}
                         fadeColor={COLORS.bg}
@@ -538,6 +550,7 @@ export default function ExploreScreen() {
                     onRefresh={() => {
                       setRefreshing(true);
                       loadData();
+                      setRefreshTick((n) => n + 1);
                     }}
                     colors={[COLORS.primary]}
                   />
@@ -583,6 +596,7 @@ export default function ExploreScreen() {
                     onRefresh={() => {
                       setRefreshing(true);
                       loadData();
+                      setRefreshTick((n) => n + 1);
                     }}
                     colors={[COLORS.primary]}
                   />

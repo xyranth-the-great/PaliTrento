@@ -13,6 +13,7 @@ import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useRequireRole } from '../../lib/guards';
 import { adminGetPickupCases, formatAdminDate, PickupNoShowCase } from '../../lib/admin';
 import { Button, Card, EmptyState, ScreenHeader, StatusPill } from '../../components/ui';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
@@ -20,6 +21,7 @@ import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
 export default function AdminPickupCasesScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const { allowed, checking } = useRequireRole('admin');
 
   const [cases, setCases] = useState<PickupNoShowCase[]>([]);
   const [loading, setLoading] = useState(true);
@@ -28,6 +30,11 @@ export default function AdminPickupCasesScreen() {
   const [search, setSearch] = useState('');
 
   const load = useCallback(async () => {
+    if (!allowed) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
     setErrorMsg(null);
     try {
       setCases(await adminGetPickupCases());
@@ -37,20 +44,31 @@ export default function AdminPickupCasesScreen() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [allowed]);
 
   useEffect(() => {
+    if (!allowed) return;
     load();
-  }, [load]);
+  }, [allowed, load]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return cases;
     return cases.filter((c) => {
-      const hay = `${c.customer_name} ${c.store_name} ${c.product_name} ${c.order_id} ${c.reason}`;
+      const hay = `${c.customer_name || ''} ${c.store_name || ''} ${c.product_name || ''} ${c.order_id || ''} ${c.reason || ''}`;
       return hay.toLowerCase().includes(q);
     });
   }, [cases, search]);
+
+  if (checking) {
+    return (
+      <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!allowed) return null;
 
   return (
     <View style={styles.screen}>
@@ -58,6 +76,7 @@ export default function AdminPickupCasesScreen() {
       <ScreenHeader
         title="Pickup no-show cases"
         subtitle={`${cases.length} recorded 72h expiry case${cases.length === 1 ? '' : 's'}`}
+        fallbackHref="/(tabs)/admin"
       />
 
       <ScrollView
@@ -125,7 +144,7 @@ export default function AdminPickupCasesScreen() {
                       {item.customer_name || 'Customer'}
                     </Text>
                     <Text style={styles.storeSub} numberOfLines={1}>
-                      {item.store_name || 'Store'} • Order #{item.order_id.slice(0, 8)}
+                      {item.store_name || 'Store'} • Order #{String(item.order_id || '').slice(0, 8) || '—'}
                     </Text>
                   </View>
                   <StatusPill label="Expired 72h" tone="bad" />

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -12,6 +12,7 @@ import {
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
+import { useRequireRole } from '../../lib/guards';
 import { adminGetAuditLogs, AuditLogEntry, formatAdminDate } from '../../lib/admin';
 import { Button, Card, Chip, EmptyState, ScreenHeader, StatusPill, Tone } from '../../components/ui';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
@@ -24,29 +25,43 @@ function actionTone(action: string): Tone {
 
 export default function AdminActivityLogScreen() {
   const insets = useSafeAreaInsets();
+  const { allowed, checking } = useRequireRole('admin');
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [actionFilter, setActionFilter] = useState('');
   const [search, setSearch] = useState('');
+  const reqIdRef = useRef(0);
 
   const load = useCallback(async () => {
-    setErrorMsg(null);
-    try {
-      setLogs(await adminGetAuditLogs(actionFilter || undefined));
-    } catch (e: any) {
-      setErrorMsg(e?.message || 'Could not load activity records.');
-    } finally {
+    if (!allowed) {
       setLoading(false);
       setRefreshing(false);
+      return;
     }
-  }, [actionFilter]);
+    const reqId = ++reqIdRef.current;
+    setErrorMsg(null);
+    try {
+      const next = await adminGetAuditLogs(actionFilter || undefined);
+      if (reqId === reqIdRef.current) setLogs(next);
+    } catch (e: any) {
+      if (reqId === reqIdRef.current) {
+        setErrorMsg(e?.message || 'Could not load activity records.');
+      }
+    } finally {
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    }
+  }, [actionFilter, allowed]);
 
   useEffect(() => {
+    if (!allowed) return;
     setLoading(true);
     load();
-  }, [load]);
+  }, [allowed, load]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -57,12 +72,23 @@ export default function AdminActivityLogScreen() {
     });
   }, [logs, search]);
 
+  if (checking) {
+    return (
+      <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!allowed) return null;
+
   return (
     <View style={styles.screen}>
       <StatusBar style="dark" />
       <ScreenHeader
         title="Activity log"
         subtitle={`${filtered.length} recent record${filtered.length === 1 ? '' : 's'}`}
+        fallbackHref="/(tabs)/admin"
       />
 
       <ScrollView

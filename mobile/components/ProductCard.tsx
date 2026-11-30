@@ -25,7 +25,8 @@ interface ProductCardProps {
 function ProductCardBase({ product, store, onPress }: ProductCardProps) {
   const images = getProductImages(product);
   const srp = getSrpStatus(product);
-  const unit = UNITS[product.unit] || product.unit || 'pc';
+  const rawUnit = UNITS[product.unit] || product.unit || 'pc';
+  const unit = rawUnit.replace(/^per\s+/i, '');
   const isPremium = Boolean(store?.is_premium || product.is_premium_store);
   const showcase = getProductShowcaseTheme(product);
 
@@ -120,10 +121,7 @@ function ProductCardBase({ product, store, onPress }: ProductCardProps) {
   );
 }
 
-export const ProductCard = React.memo(
-  ProductCardBase,
-  (prev, next) => prev.product === next.product && prev.store === next.store
-);
+export const ProductCard = React.memo(ProductCardBase);
 
 const styles = StyleSheet.create({
   flexFill: {

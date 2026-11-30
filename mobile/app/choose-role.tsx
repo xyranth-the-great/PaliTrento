@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
@@ -7,6 +7,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
 import { Button } from '../components/ui';
 import { LogoMark } from '../components/LogoMark';
+import { appAlert } from '../lib/alert';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../lib/theme';
 
 type Role = 'customer' | 'business_owner';
@@ -26,15 +27,18 @@ export default function ChooseRoleScreen() {
   const firstName = (session?.user?.user_metadata?.full_name || '').split(' ')[0];
 
   const submit = async () => {
-    if (!role) return;
+    if (!role || busy) return;
     setBusy(true);
-    const { error } = await completeGoogleRole(role);
-    setBusy(false);
-    if (error) {
-      Alert.alert('Could not save', error);
-      return;
+    try {
+      const { error } = await completeGoogleRole(role);
+      if (error) {
+        appAlert('Could not save', error);
+        return;
+      }
+      router.replace(role === 'business_owner' ? '/seller/store-setup' : '/(tabs)');
+    } finally {
+      setBusy(false);
     }
-    router.replace(role === 'business_owner' ? '/seller/store-setup' : '/(tabs)');
   };
 
   return (

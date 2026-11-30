@@ -7,6 +7,31 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 }
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
+const RATE_LIMIT_MS = 60_000
+
+function generateSecureOtp(): string {
+  // Rejection-sampled uniform 6-digit code in [100000, 999999]
+  const range = 900_000
+  const maxValid = Math.floor(0x1_0000_0000 / range) * range
+  const buf = new Uint32Array(1)
+  while (true) {
+    crypto.getRandomValues(buf)
+    if (buf[0] < maxValid) {
+      return String(100_000 + (buf[0] % range))
+    }
+  }
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 async function emailIsRegistered(supabase: ReturnType<typeof createClient>, email: string) {
   const perPage = 1000
 
@@ -27,11 +52,13 @@ serve(async (req) => {
   }
 
   try {
-    const { email, code, purpose } = await req.json()
+    const body = await req.json()
+    const email = body?.email
+    const purpose = typeof body?.purpose === 'string' && body.purpose.trim() ? body.purpose.trim() : 'verify'
 
-    if (typeof email !== 'string' || !email.trim() || typeof code !== 'string' || !code) {
+    if (typeof email !== 'string' || !EMAIL_RE.test(email.trim())) {
       return new Response(
-        JSON.stringify({ error: 'Missing email or code' }),
+        JSON.stringify({ error: 'Please provide a valid email address.' }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       )
     }
@@ -40,10 +67,10 @@ serve(async (req) => {
 
     // Supabase client with service role
     const supabaseUrl = Deno.env.get('SUPABASE_URL')!
-    const supabaseServiceKey = Deno.env.get('SERVICE_ROLE_KEY')!
+    const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? Deno.env.get('SERVICE_ROLE_KEY')!
     const supabase = createClient(supabaseUrl, supabaseServiceKey)
 
-    if ((purpose || 'verify') === 'verify') {
+    if (purpose === 'verify') {
       if (await emailIsRegistered(supabase, normalizedEmail)) {
         return new Response(
           JSON.stringify({
@@ -53,6 +80,26 @@ serve(async (req) => {
           { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         )
       }
+    }
+
+    // Per-email 60-second cooldown to prevent OTP spam
+    const sinceIso = new Date(Date.now() - RATE_LIMIT_MS).toISOString()
+    const { data: recentRows } = await supabase
+      .from('email_otp_codes')
+      .select('id, created_at')
+      .eq('email', normalizedEmail)
+      .eq('purpose', purpose)
+      .gte('created_at', sinceIso)
+      .limit(1)
+
+    if (recentRows && recentRows.length > 0) {
+      return new Response(
+        JSON.stringify({
+          code: 'OTP_RATE_LIMITED',
+          error: 'Please wait a minute before requesting another verification code.',
+        }),
+        { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
     }
 
     // Get Resend API key from environment
@@ -65,6 +112,10 @@ serve(async (req) => {
       )
     }
 
+    // Always generate the OTP server-side (ignore any client-supplied code)
+    const code = generateSecureOtp()
+    const safeCode = escapeHtml(code)
+
     // Store OTP code in database (expires in 10 minutes)
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString()
     const { error: dbError } = await supabase
@@ -72,7 +123,7 @@ serve(async (req) => {
       .insert({
         email: normalizedEmail,
         code,
-        purpose: purpose || 'verify',
+        purpose,
         expires_at: expiresAt,
       })
 
@@ -85,7 +136,7 @@ serve(async (req) => {
     }
 
     // Send email via Resend
-    const logoUrl = 'https://palitrento.online/logo.png';
+    const logoUrl = 'https://palitrento.online/logo.png'
     const emailHtml = `
       <!DOCTYPE html>
       <html>
@@ -102,7 +153,7 @@ serve(async (req) => {
             <h2 style="color: #1c2a20; margin-top: 0;">Your verification code</h2>
             <p style="color: #5b675f; font-size: 16px;">Enter this code to complete your registration:</p>
             <div style="background: #f6f3ec; border: 2px dashed #dcdad3; border-radius: 8px; padding: 24px; text-align: center; margin: 24px 0;">
-              <span style="font-size: 32px; font-weight: 800; color: #1f4d2e; letter-spacing: 8px; font-family: monospace;">${code}</span>
+              <span style="font-size: 32px; font-weight: 800; color: #1f4d2e; letter-spacing: 8px; font-family: monospace;">${safeCode}</span>
             </div>
             <p style="color: #5b675f; font-size: 14px; margin-top: 24px;">This code expires in <strong>10 minutes</strong>.</p>
             <p style="color: #5b675f; font-size: 14px;">If you didn't request this, please ignore this email.</p>
@@ -145,7 +196,6 @@ A local directory for the Municipality of Trento, Agusan del Sur
 
     if (!res.ok) {
       console.error('Resend error:', data)
-      // Clean up the code if email failed
       await supabase.from('email_otp_codes').delete().eq('email', normalizedEmail).eq('code', code)
       return new Response(
         JSON.stringify({ error: 'Failed to send email', details: data }),

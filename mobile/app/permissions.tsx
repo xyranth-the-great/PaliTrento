@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Location from 'expo-location';
-import { initNativeNotifications, requestPushPermission } from '../lib/push';
+import { getPushPermissionStatus, initNativeNotifications, requestPushPermission } from '../lib/push';
 import { useAuth } from '../context/AuthContext';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../lib/theme';
 
@@ -12,14 +13,42 @@ type PermState = 'idle' | 'granted' | 'denied';
 
 export default function PermissionsScreen() {
   const router = useRouter();
-  const { completeOnboarding } = useAuth();
+  const { completeOnboarding, session } = useAuth();
   const [locStatus, setLocStatus] = useState<PermState>('idle');
+  const [locCanAsk, setLocCanAsk] = useState(true);
   const [notifStatus, setNotifStatus] = useState<PermState>('idle');
+  const [busy, setBusy] = useState(false);
+
+  // Sync existing OS permissions on mount so previously granted permissions display accurately
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const loc = await Location.getForegroundPermissionsAsync();
+        if (active) {
+          setLocCanAsk(loc.canAskAgain ?? true);
+          if (loc.status === 'granted') setLocStatus('granted');
+        }
+      } catch {}
+      try {
+        const notif = await getPushPermissionStatus();
+        if (active && notif === 'granted') setNotifStatus('granted');
+      } catch {}
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const askLocation = async () => {
+    if (locStatus === 'denied' && !locCanAsk && Platform.OS !== 'web') {
+      Linking.openSettings().catch(() => {});
+      return;
+    }
     try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      setLocStatus(status === 'granted' ? 'granted' : 'denied');
+      const res = await Location.requestForegroundPermissionsAsync();
+      setLocCanAsk(res.canAskAgain ?? true);
+      setLocStatus(res.status === 'granted' ? 'granted' : 'denied');
     } catch {
       setLocStatus('denied');
     }
@@ -29,6 +58,7 @@ export default function PermissionsScreen() {
     try {
       await initNativeNotifications();
       const status = await requestPushPermission();
+      await AsyncStorage.setItem('palitrento_push_perm_asked_v1', '1').catch(() => {});
       setNotifStatus(status === 'granted' ? 'granted' : 'denied');
     } catch {
       setNotifStatus('denied');
@@ -36,14 +66,24 @@ export default function PermissionsScreen() {
   };
 
   const handleContinue = async () => {
-    await completeOnboarding();
-    router.replace('/(auth)/login');
+    if (busy) return;
+    setBusy(true);
+    try {
+      await completeOnboarding();
+      router.replace(session ? '/(tabs)' : '/(auth)/login');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
     <SafeAreaView style={styles.screen}>
       <View style={styles.top}>
-        <Pressable onPress={() => router.back()} style={styles.backBtn} hitSlop={8}>
+        <Pressable
+          onPress={() => (router.canGoBack() ? router.back() : router.replace('/onboarding'))}
+          style={styles.backBtn}
+          hitSlop={8}
+        >
           <Ionicons name="chevron-back" size={22} color={COLORS.primaryDark} />
         </Pressable>
       </View>
@@ -70,7 +110,13 @@ export default function PermissionsScreen() {
             style={[styles.pillBtn, locStatus === 'granted' && styles.pillBtnGranted]}
           >
             <Text style={[styles.pillBtnText, locStatus === 'granted' && styles.pillBtnTextGranted]}>
-              {locStatus === 'granted' ? 'Allowed' : locStatus === 'denied' ? 'Retry' : 'Allow'}
+              {locStatus === 'granted'
+                ? 'Allowed'
+                : locStatus === 'denied'
+                  ? !locCanAsk && Platform.OS !== 'web'
+                    ? 'Settings'
+                    : 'Retry'
+                  : 'Allow'}
             </Text>
           </Pressable>
         </View>
@@ -98,9 +144,10 @@ export default function PermissionsScreen() {
       <View style={styles.footer}>
         <Pressable
           onPress={handleContinue}
-          style={({ pressed }) => [styles.primaryBtn, pressed && styles.btnPressed]}
+          disabled={busy}
+          style={({ pressed }) => [styles.primaryBtn, (pressed || busy) && styles.btnPressed]}
         >
-          <Text style={styles.primaryBtnText}>Continue to Log in</Text>
+          <Text style={styles.primaryBtnText}>{session ? 'Done' : 'Continue to Log in'}</Text>
         </Pressable>
       </View>
     </SafeAreaView>
@@ -173,11 +220,12 @@ const styles = StyleSheet.create({
   },
   cardTitle: {
     fontSize: 14,
-    fontWeight: '700',
+    fontFamily: FONTS.bold,
     color: COLORS.ink,
   },
   cardDesc: {
     fontSize: 12,
+    fontFamily: FONTS.regular,
     lineHeight: 17,
     color: COLORS.muted,
   },
@@ -195,7 +243,7 @@ const styles = StyleSheet.create({
   },
   pillBtnText: {
     fontSize: 12,
-    fontWeight: '700',
+    fontFamily: FONTS.bold,
     color: COLORS.primary,
   },
   pillBtnTextGranted: {

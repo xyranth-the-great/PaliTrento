@@ -3,6 +3,7 @@ import { Animated, PanResponder, Pressable, StyleSheet, Text, View } from 'react
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useNotifications } from '../context/NotificationContext';
+import { useReducedMotion } from '../lib/perf';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../lib/theme';
 import type { Tone } from './ui';
 
@@ -16,21 +17,35 @@ const TONE_ACCENT: Record<Tone, { bg: string; fg: string; icon: keyof typeof Ion
 
 export function NotificationToast() {
   const insets = useSafeAreaInsets();
+  const reduceMotion = useReducedMotion();
   const { activeToast, dismissToast } = useNotifications();
   const slide = useRef(new Animated.Value(-120)).current;
   const opacity = useRef(new Animated.Value(0)).current;
+  const dismissingIdRef = useRef<string | null>(null);
+  const currentIdRef = useRef<string | null>(null);
+  currentIdRef.current = activeToast?.id ?? null;
 
   const animateOutAndDismiss = useCallback(
     (after?: () => void) => {
+      const id = currentIdRef.current;
+      if (!id || dismissingIdRef.current === id) return;
+      dismissingIdRef.current = id;
+
+      if (reduceMotion) {
+        dismissToast();
+        if (after) after();
+        return;
+      }
+
       Animated.parallel([
         Animated.timing(slide, { toValue: -120, duration: 170, useNativeDriver: true }),
         Animated.timing(opacity, { toValue: 0, duration: 160, useNativeDriver: true }),
       ]).start(() => {
-        dismissToast();
+        if (currentIdRef.current === id) dismissToast();
         if (after) after();
       });
     },
-    [dismissToast, opacity, slide]
+    [dismissToast, opacity, reduceMotion, slide]
   );
 
   const dismissRef = useRef(animateOutAndDismiss);
@@ -63,6 +78,12 @@ export function NotificationToast() {
 
   useEffect(() => {
     if (activeToast) {
+      dismissingIdRef.current = null;
+      if (reduceMotion) {
+        slide.setValue(0);
+        opacity.setValue(1);
+        return;
+      }
       slide.setValue(-100);
       opacity.setValue(0);
       Animated.parallel([
@@ -70,7 +91,7 @@ export function NotificationToast() {
         Animated.timing(opacity, { toValue: 1, duration: 180, useNativeDriver: true }),
       ]).start();
     }
-  }, [activeToast, opacity, slide]);
+  }, [activeToast, opacity, reduceMotion, slide]);
 
   if (!activeToast) return null;
 

@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import Svg, { Path, Polyline } from 'react-native-svg';
+import { useMotionAllowed } from '../../lib/motionPolicy';
 import { RADIUS } from '../../lib/theme';
 import {
   PIKACHU_CARD_BOLTS,
@@ -42,14 +43,23 @@ export function PikachuShowcaseFrame({
   style,
   innerStyle,
 }: PikachuShowcaseFrameProps) {
+  const motionAllowed = useMotionAllowed();
   const spin = useRef(new Animated.Value(0)).current;
   const surge = useRef(new Animated.Value(0)).current;
   const holo = useRef(new Animated.Value(0)).current;
   const tiltX = useRef(new Animated.Value(0)).current;
   const tiltY = useRef(new Animated.Value(0)).current;
+  const clipRef = useRef<React.ComponentRef<typeof View>>(null);
+  const originRef = useRef<{ x: number; y: number } | null>(null);
   const [box, setBox] = useState({ w: variant === 'detail' ? 340 : 180, h: variant === 'detail' ? 320 : 250 });
 
   useEffect(() => {
+    if (!motionAllowed) {
+      spin.setValue(0);
+      surge.setValue(0.35);
+      holo.setValue(0);
+      return;
+    }
     const spinLoop = Animated.loop(
       Animated.timing(spin, {
         toValue: 1,
@@ -100,7 +110,7 @@ export function PikachuShowcaseFrame({
       surgeLoop.stop();
       holoLoop.stop();
     };
-  }, [holo, spin, surge]);
+  }, [holo, motionAllowed, spin, surge]);
 
   const onLayout = (e: LayoutChangeEvent) => {
     const { width, height } = e.nativeEvent.layout;
@@ -115,12 +125,31 @@ export function PikachuShowcaseFrame({
     }
   };
 
-  const updateTilt = (e: GestureResponderEvent) => {
-    if (variant !== 'detail' || box.w <= 0 || box.h <= 0) return;
-    const nx = Math.max(-1, Math.min(1, (e.nativeEvent.locationX / box.w) * 2 - 1));
-    const ny = Math.max(-1, Math.min(1, (e.nativeEvent.locationY / box.h) * 2 - 1));
+  const applyTiltFromPage = (pageX: number, pageY: number) => {
+    const origin = originRef.current;
+    if (!origin || box.w <= 0 || box.h <= 0) return;
+    const relX = pageX - origin.x;
+    const relY = pageY - origin.y;
+    const nx = Math.max(-1, Math.min(1, (relX / box.w) * 2 - 1));
+    const ny = Math.max(-1, Math.min(1, (relY / box.h) * 2 - 1));
     tiltY.setValue(nx * 10);
     tiltX.setValue(-ny * 8);
+  };
+
+  const handleTouchStart = (e: GestureResponderEvent) => {
+    if (variant !== 'detail' || !motionAllowed || box.w <= 0 || box.h <= 0) return;
+    const { pageX, pageY } = e.nativeEvent;
+    if (clipRef.current && typeof clipRef.current.measureInWindow === 'function') {
+      clipRef.current.measureInWindow((x, y) => {
+        originRef.current = { x, y };
+        applyTiltFromPage(pageX, pageY);
+      });
+    }
+  };
+
+  const updateTilt = (e: GestureResponderEvent) => {
+    if (variant !== 'detail' || !motionAllowed || box.w <= 0 || box.h <= 0) return;
+    applyTiltFromPage(e.nativeEvent.pageX, e.nativeEvent.pageY);
   };
 
   const resetTilt = () => {
@@ -145,7 +174,7 @@ export function PikachuShowcaseFrame({
 
   return (
     <Animated.View
-      onTouchStart={updateTilt}
+      onTouchStart={handleTouchStart}
       onTouchMove={updateTilt}
       onTouchEnd={resetTilt}
       onTouchCancel={resetTilt}
@@ -175,6 +204,7 @@ export function PikachuShowcaseFrame({
 
       {/* Spinning Electric Conic Ring */}
       <View
+        ref={clipRef}
         onLayout={onLayout}
         style={[
           styles.ringClip,
@@ -237,35 +267,39 @@ export function PikachuShowcaseFrame({
           </Animated.View>
 
           {/* Twinkling Sparkles (`pk-glit`) */}
-          <View
-            pointerEvents="none"
-            style={[styles.sparklesWrap, variant === 'card' && styles.holoCardRegion]}
-          >
-            {PIKACHU_SPARKLES.map(([xPct, yPct, sz, delay], idx) => (
-              <TwinkleSpark
-                key={idx}
-                xPct={xPct}
-                yPct={yPct}
-                size={variant === 'detail' ? sz + 1.5 : sz}
-                delay={delay}
-              />
-            ))}
-          </View>
+          {motionAllowed && (
+            <View
+              pointerEvents="none"
+              style={[styles.sparklesWrap, variant === 'card' && styles.holoCardRegion]}
+            >
+              {PIKACHU_SPARKLES.map(([xPct, yPct, sz, delay], idx) => (
+                <TwinkleSpark
+                  key={idx}
+                  xPct={xPct}
+                  yPct={yPct}
+                  size={variant === 'detail' ? sz + 1.5 : sz}
+                  delay={delay}
+                />
+              ))}
+            </View>
+          )}
         </View>
       </View>
 
       {/* Zapping SVG Lightning Bolts around the perimeter */}
-      <View pointerEvents="none" style={styles.boltsOverlay}>
-        {bolts.map(([leftPct, topPct], idx) => (
-          <PikachuBolt
-            key={idx}
-            index={idx}
-            leftPct={leftPct}
-            topPct={topPct}
-            scale={variant === 'detail' ? 1.15 : 0.85}
-          />
-        ))}
-      </View>
+      {motionAllowed && (
+        <View pointerEvents="none" style={styles.boltsOverlay}>
+          {bolts.map(([leftPct, topPct], idx) => (
+            <PikachuBolt
+              key={idx}
+              index={idx}
+              leftPct={leftPct}
+              topPct={topPct}
+              scale={variant === 'detail' ? 1.15 : 0.85}
+            />
+          ))}
+        </View>
+      )}
     </Animated.View>
   );
 }
@@ -427,11 +461,16 @@ export function PikachuPriceUnderline({
   width?: number;
   style?: StyleProp<ViewStyle>;
 }) {
+  const motionAllowed = useMotionAllowed();
   const slide = useRef(new Animated.Value(0)).current;
   const [measuredW, setMeasuredW] = useState(width ?? 116);
   const period = 10;
 
   useEffect(() => {
+    if (!motionAllowed) {
+      slide.setValue(0);
+      return;
+    }
     const loop = Animated.loop(
       Animated.timing(slide, {
         toValue: 1,
@@ -442,7 +481,7 @@ export function PikachuPriceUnderline({
     );
     loop.start();
     return () => loop.stop();
-  }, [slide]);
+  }, [motionAllowed, slide]);
 
   const effectiveW = width ?? measuredW;
   const tx = slide.interpolate({ inputRange: [0, 1], outputRange: [0, -period] });

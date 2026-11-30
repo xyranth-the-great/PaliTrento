@@ -1,7 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   FlatList,
   Pressable,
   RefreshControl,
@@ -15,6 +14,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { SwipeTabContent } from '../../components/SwipeTabContent';
 import { useAuth } from '../../context/AuthContext';
+import { appAlert } from '../../lib/alert';
 import { LIST_PERF_PROPS } from '../../lib/perf';
 import { getMyOrders, OrderRecord } from '../../lib/data';
 import { getPickupCountdown } from '../../lib/notifications';
@@ -39,32 +39,30 @@ export default function OrdersScreen() {
   const params = useLocalSearchParams<{ orderId?: string }>();
   const { session } = useAuth();
 
+  const listRef = useRef<FlatList<OrderRecord>>(null);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterKey>('all');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [highlightId, setHighlightId] = useState<string | null>(params.orderId || null);
 
-  useEffect(() => {
-    if (params.orderId) {
-      setFilter('all');
-      setHighlightId(params.orderId);
-      const t = setTimeout(() => setHighlightId(null), 4000);
-      return () => clearTimeout(t);
-    }
-  }, [params.orderId]);
-
   const loadOrders = useCallback(async () => {
     if (!session?.user?.id) {
+      setOrders([]);
       setLoading(false);
+      setRefreshing(false);
       return;
     }
-    const list = await getMyOrders(session.user.id);
-    setOrders(list);
-    setNowMs(Date.now());
-    setLoading(false);
-    setRefreshing(false);
+    try {
+      const list = await getMyOrders(session.user.id);
+      setOrders(list);
+      setNowMs(Date.now());
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
   }, [session?.user?.id]);
 
   useEffect(() => {
@@ -106,22 +104,47 @@ export default function OrdersScreen() {
     return orders.filter((o) => ['CANCELLED', 'EXPIRED'].includes(o.status));
   }, [orders, filter]);
 
+  // Highlight and scroll to a deep-linked orderId once orders finish loading
+  useEffect(() => {
+    if (!params.orderId || loading) return;
+    setFilter('all');
+    setHighlightId(params.orderId);
+    const idx = orders.findIndex((o) => o.id === params.orderId);
+    if (idx >= 0) {
+      setTimeout(() => {
+        try {
+          listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.3 });
+        } catch {}
+      }, 120);
+    }
+    const t = setTimeout(() => setHighlightId(null), 4000);
+    return () => clearTimeout(t);
+  }, [loading, orders, params.orderId]);
+
   const cancelOrder = (orderId: string) => {
-    Alert.alert('Cancel reservation?', 'This will release your reserved item back to the store.', [
+    if (cancellingId) return;
+    appAlert('Cancel reservation?', 'This will release your reserved item back to the store.', [
       { text: 'Keep it', style: 'cancel' },
       {
         text: 'Cancel order',
         style: 'destructive',
         onPress: async () => {
-          const { error } = await supabase.rpc('update_order_status', {
-            p_order_id: orderId,
-            p_new_status: 'CANCELLED',
-            p_cancellation_reason: null,
-          });
-          if (error) {
-            Alert.alert('Could not cancel', error.message);
-          } else {
-            loadOrders();
+          setCancellingId(orderId);
+          try {
+            const { error } = await supabase.rpc('update_order_status', {
+              p_order_id: orderId,
+              p_new_status: 'CANCELLED',
+              p_cancellation_reason: null,
+            });
+            if (error) {
+              appAlert('Could not cancel', error.message);
+            } else {
+              await loadOrders();
+            }
+          } catch (e: any) {
+            appAlert('Could not cancel', e?.message || 'Please try again.');
+          } finally {
+            setCancellingId(null);
           }
         },
       },
@@ -167,8 +190,10 @@ export default function OrdersScreen() {
           style={{ flex: 1 }}
         >
           <FlatList
+            ref={listRef}
             data={filtered}
             keyExtractor={extractOrderId}
+            onScrollToIndexFailed={() => {}}
             {...LIST_PERF_PROPS}
             contentContainerStyle={styles.listPad}
             ItemSeparatorComponent={OrderListSeparator}
@@ -187,18 +212,28 @@ export default function OrdersScreen() {
               <View style={styles.emptyIcon}>
                 <Ionicons name="bag-check-outline" size={30} color={COLORS.primary} />
               </View>
-              <Text style={styles.emptyTitle}>No orders yet</Text>
-              <Text style={styles.emptySub}>
-                Reserve items from verified Trento stores and track pickup status right here.
+              <Text style={styles.emptyTitle}>
+                {orders.length === 0 ? 'No orders yet' : `No ${filter} orders`}
               </Text>
-              <Pressable
-                onPress={() =>
-                  router.push({ pathname: '/(tabs)/explore', params: { mode: 'products' } })
-                }
-                style={styles.shopBtn}
-              >
-                <Text style={styles.shopBtnText}>Browse products</Text>
-              </Pressable>
+              <Text style={styles.emptySub}>
+                {orders.length === 0
+                  ? 'Reserve items from verified Trento stores and track pickup status right here.'
+                  : 'Try another filter tab to view your other reservations.'}
+              </Text>
+              {orders.length === 0 ? (
+                <Pressable
+                  onPress={() =>
+                    router.push({ pathname: '/(tabs)/explore', params: { mode: 'products' } })
+                  }
+                  style={styles.shopBtn}
+                >
+                  <Text style={styles.shopBtnText}>Browse products</Text>
+                </Pressable>
+              ) : (
+                <Pressable onPress={() => setFilter('all')} style={styles.shopBtn}>
+                  <Text style={styles.shopBtnText}>Show all orders</Text>
+                </Pressable>
+              )}
             </View>
           }
           renderItem={({ item }) => {
@@ -230,7 +265,12 @@ export default function OrdersScreen() {
 
                 <View style={styles.priceLine}>
                   <Text style={styles.qtyText}>
-                    {item.quantity} × {peso(item.products?.current_price || 0)}
+                    {item.quantity} ×{' '}
+                    {peso(
+                      item.quantity > 0
+                        ? Number(item.total_price || 0) / item.quantity
+                        : Number(item.total_price || 0)
+                    )}
                   </Text>
                   <Text style={styles.totalVal}>{peso(item.total_price)}</Text>
                 </View>
@@ -292,8 +332,14 @@ export default function OrdersScreen() {
                   </Pressable>
 
                   {item.status === 'PENDING' && (
-                    <Pressable onPress={() => cancelOrder(item.id)} style={styles.cancelBtn}>
-                      <Text style={styles.cancelBtnText}>Cancel</Text>
+                    <Pressable
+                      onPress={() => cancelOrder(item.id)}
+                      disabled={cancellingId === item.id}
+                      style={[styles.cancelBtn, cancellingId === item.id && { opacity: 0.55 }]}
+                    >
+                      <Text style={styles.cancelBtnText}>
+                        {cancellingId === item.id ? 'Cancelling...' : 'Cancel'}
+                      </Text>
                     </Pressable>
                   )}
                 </View>

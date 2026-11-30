@@ -1,12 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Image,
-  KeyboardAvoidingView,
   Linking,
   Modal,
-  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -19,11 +16,12 @@ import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { appAlert } from '../../lib/alert';
+import { useRequireRole } from '../../lib/guards';
 import {
   AdminBusinessDocument,
   adminGetBusinessDocuments,
   adminGetBusinessDocumentUrl,
-  adminReviewBusinessDocument,
   DOC_STATUS_META,
   DOC_TYPE_LABELS,
   formatAdminDate,
@@ -34,6 +32,7 @@ import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
 export default function AdminVerificationDocsScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const { allowed, checking } = useRequireRole('admin');
 
   const [docs, setDocs] = useState<AdminBusinessDocument[]>([]);
   const [loading, setLoading] = useState(true);
@@ -44,35 +43,45 @@ export default function AdminVerificationDocsScreen() {
   const [typeFilter, setTypeFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
 
-  // Modal state
+  // Viewer modal state
   const [activeDoc, setActiveDoc] = useState<AdminBusinessDocument | null>(null);
-  const [reviewMode, setReviewMode] = useState<'VIEW' | 'APPROVE' | 'REJECT'>('VIEW');
   const [signedUrl, setSignedUrl] = useState<string | null>(null);
   const [loadingUrl, setLoadingUrl] = useState(false);
-  const [rejectReason, setRejectReason] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+
+  const listReqIdRef = useRef(0);
+  const urlReqIdRef = useRef(0);
 
   const load = useCallback(async () => {
-    setErrorMsg(null);
-    try {
-      setDocs(
-        await adminGetBusinessDocuments({
-          documentType: typeFilter || undefined,
-          status: statusFilter || undefined,
-        })
-      );
-    } catch (e: any) {
-      setErrorMsg(e?.message || 'Could not load business verification documents.');
-    } finally {
+    if (!allowed) {
       setLoading(false);
       setRefreshing(false);
+      return;
     }
-  }, [statusFilter, typeFilter]);
+    const reqId = ++listReqIdRef.current;
+    setErrorMsg(null);
+    try {
+      const next = await adminGetBusinessDocuments({
+        documentType: typeFilter || undefined,
+        status: statusFilter || undefined,
+      });
+      if (reqId === listReqIdRef.current) setDocs(next);
+    } catch (e: any) {
+      if (reqId === listReqIdRef.current) {
+        setErrorMsg(e?.message || 'Could not load business verification documents.');
+      }
+    } finally {
+      if (reqId === listReqIdRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    }
+  }, [allowed, statusFilter, typeFilter]);
 
   useEffect(() => {
+    if (!allowed) return;
     setLoading(true);
     load();
-  }, [load]);
+  }, [allowed, load]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -83,48 +92,47 @@ export default function AdminVerificationDocsScreen() {
     });
   }, [docs, search]);
 
-  const openModal = async (doc: AdminBusinessDocument, mode: 'VIEW' | 'APPROVE' | 'REJECT') => {
+  const openModal = async (doc: AdminBusinessDocument) => {
+    const reqId = ++urlReqIdRef.current;
     setActiveDoc(doc);
-    setReviewMode(mode);
-    setRejectReason(doc.rejection_reason || '');
     setSignedUrl(null);
     if (doc.file_path) {
       setLoadingUrl(true);
       try {
-        setSignedUrl(await adminGetBusinessDocumentUrl(doc.file_path));
+        const url = await adminGetBusinessDocumentUrl(doc.file_path);
+        if (reqId === urlReqIdRef.current) setSignedUrl(url);
       } catch {
-        setSignedUrl(null);
+        if (reqId === urlReqIdRef.current) setSignedUrl(null);
       } finally {
-        setLoadingUrl(false);
+        if (reqId === urlReqIdRef.current) setLoadingUrl(false);
       }
+    } else {
+      setLoadingUrl(false);
     }
   };
 
-  const handleReview = async () => {
-    if (!activeDoc || reviewMode === 'VIEW') return;
-    if (reviewMode === 'REJECT' && !rejectReason.trim()) {
-      Alert.alert('Reason required', 'Explain why this document is being rejected.');
-      return;
-    }
-    setSubmitting(true);
-    try {
-      await adminReviewBusinessDocument({
-        documentId: activeDoc.id,
-        action: reviewMode,
-        rejectionReason: reviewMode === 'REJECT' ? rejectReason : null,
-      });
-      setActiveDoc(null);
-      Alert.alert(
-        'Document updated',
-        reviewMode === 'APPROVE' ? 'Document approved.' : 'Document rejected.'
-      );
-      await load();
-    } catch (e: any) {
-      Alert.alert('Review notice', e?.message || 'Could not review this document.');
-    } finally {
-      setSubmitting(false);
-    }
+  const closeModal = () => {
+    urlReqIdRef.current += 1;
+    setActiveDoc(null);
+    setSignedUrl(null);
+    setLoadingUrl(false);
   };
+
+  const openExternalUrl = (url: string) => {
+    Linking.openURL(url).catch(() => {
+      appAlert('Could not open file', 'No browser or document viewer is available for this link.');
+    });
+  };
+
+  if (checking) {
+    return (
+      <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!allowed) return null;
 
   const isImage = Boolean(activeDoc?.mime_type?.startsWith('image/'));
 
@@ -133,7 +141,8 @@ export default function AdminVerificationDocsScreen() {
       <StatusBar style="dark" />
       <ScreenHeader
         title="Verification documents"
-        subtitle={`${filtered.length} document${filtered.length === 1 ? '' : 's'}`}
+        subtitle={`${filtered.length} archived record${filtered.length === 1 ? '' : 's'}`}
+        fallbackHref="/(tabs)/admin"
       />
 
       <ScrollView
@@ -149,6 +158,13 @@ export default function AdminVerificationDocsScreen() {
           />
         }
       >
+        <View style={styles.infoBanner}>
+          <Ionicons name="information-circle-outline" size={17} color={COLORS.primary} />
+          <Text style={styles.infoText}>
+            This archive shows uploaded compliance files. Approve or decline permits directly on each store's review screen.
+          </Text>
+        </View>
+
         <View style={styles.searchWrap}>
           <Ionicons name="search" size={17} color={COLORS.muted} />
           <TextInput
@@ -218,7 +234,7 @@ export default function AdminVerificationDocsScreen() {
           <EmptyState
             icon="folder-open-outline"
             title="No documents found"
-            text="No business verification documents match your current filter. Permits uploaded on store submissions can also be reviewed directly from Store Verification."
+            text="No business verification documents match your current filter. Permits uploaded on store submissions can be reviewed directly from Store Verification."
           />
         ) : (
           <View style={{ gap: 10 }}>
@@ -256,12 +272,12 @@ export default function AdminVerificationDocsScreen() {
                       icon="eye-outline"
                       variant="outline"
                       small
-                      onPress={() => openModal(doc, 'VIEW')}
+                      onPress={() => openModal(doc)}
                       style={{ flex: 1 }}
                     />
                     {doc.store_id ? (
                       <Button
-                        title="Store review"
+                        title="Review on store page"
                         icon="storefront-outline"
                         variant="soft"
                         small
@@ -272,27 +288,6 @@ export default function AdminVerificationDocsScreen() {
                       />
                     ) : null}
                   </View>
-
-                  {doc.status === 'PENDING_REVIEW' ? (
-                    <View style={styles.btnRow}>
-                      <Button
-                        title="Approve"
-                        icon="checkmark"
-                        variant="primary"
-                        small
-                        onPress={() => openModal(doc, 'APPROVE')}
-                        style={{ flex: 1 }}
-                      />
-                      <Button
-                        title="Reject"
-                        icon="close"
-                        variant="danger"
-                        small
-                        onPress={() => openModal(doc, 'REJECT')}
-                        style={{ flex: 1 }}
-                      />
-                    </View>
-                  ) : null}
                 </Card>
               );
             })}
@@ -300,35 +295,25 @@ export default function AdminVerificationDocsScreen() {
         )}
       </ScrollView>
 
-      {/* Document Viewer / Review Modal */}
+      {/* Document Viewer Modal */}
       <Modal
         visible={Boolean(activeDoc)}
         transparent
+        statusBarTranslucent
         animationType="slide"
-        onRequestClose={() => { if (!submitting) setActiveDoc(null); }}
+        onRequestClose={closeModal}
       >
-        <KeyboardAvoidingView
-          style={{ flex: 1, justifyContent: 'flex-end' }}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        >
-          <Pressable
-            style={styles.backdrop}
-            onPress={() => !submitting && setActiveDoc(null)}
-          />
+        <View style={{ flex: 1, justifyContent: 'flex-end' }}>
+          <Pressable style={styles.backdrop} onPress={closeModal} />
           <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 16) + 8 }]}>
             <View style={styles.grabber} />
             {activeDoc ? (
-              <ScrollView style={{ maxHeight: 560 }} keyboardShouldPersistTaps="handled">
+              <ScrollView style={{ maxHeight: 540 }}>
                 <Text style={styles.sheetTitle}>
-                  {reviewMode === 'APPROVE'
-                    ? 'Approve document'
-                    : reviewMode === 'REJECT'
-                      ? 'Reject document'
-                      : DOC_TYPE_LABELS[activeDoc.document_type] || activeDoc.document_type}
+                  {DOC_TYPE_LABELS[activeDoc.document_type] || activeDoc.document_type}
                 </Text>
                 <Text style={styles.sheetSub}>
-                  {activeDoc.stores?.business_name || 'Store'} ({activeDoc.stores?.trn_code || '—'}) •{' '}
-                  {DOC_TYPE_LABELS[activeDoc.document_type] || activeDoc.document_type}
+                  {activeDoc.stores?.business_name || 'Store'} ({activeDoc.stores?.trn_code || '—'})
                 </Text>
 
                 <View style={styles.previewBox}>
@@ -347,7 +332,7 @@ export default function AdminVerificationDocsScreen() {
                         icon="open-outline"
                         variant="soft"
                         small
-                        onPress={() => Linking.openURL(signedUrl)}
+                        onPress={() => openExternalUrl(signedUrl)}
                       />
                     </View>
                   ) : (
@@ -355,44 +340,22 @@ export default function AdminVerificationDocsScreen() {
                   )}
                 </View>
 
-                {reviewMode === 'REJECT' ? (
-                  <View style={{ marginTop: 12 }}>
-                    <Text style={styles.fieldLabel}>
-                      Rejection reason <Text style={{ color: COLORS.bad }}>*</Text>
-                    </Text>
-                    <TextInput
-                      value={rejectReason}
-                      onChangeText={setRejectReason}
-                      multiline
-                      placeholder="Explain why this document is rejected..."
-                      placeholderTextColor={COLORS.muted}
-                      style={styles.textArea}
-                    />
-                  </View>
-                ) : null}
-
                 <View style={styles.modalBtnRow}>
                   <Button
                     title="Close"
                     variant="outline"
-                    disabled={submitting}
-                    onPress={() => setActiveDoc(null)}
+                    onPress={closeModal}
                     style={{ flex: 1 }}
                   />
-                  {reviewMode === 'APPROVE' ? (
+                  {activeDoc.store_id ? (
                     <Button
-                      title="Approve"
+                      title="Open store review"
                       variant="primary"
-                      loading={submitting}
-                      onPress={handleReview}
-                      style={{ flex: 1 }}
-                    />
-                  ) : reviewMode === 'REJECT' ? (
-                    <Button
-                      title="Reject"
-                      variant="danger"
-                      loading={submitting}
-                      onPress={handleReview}
+                      onPress={() => {
+                        const sid = activeDoc.store_id;
+                        closeModal();
+                        router.push({ pathname: '/admin/store/[id]', params: { id: sid } });
+                      }}
                       style={{ flex: 1 }}
                     />
                   ) : null}
@@ -400,7 +363,7 @@ export default function AdminVerificationDocsScreen() {
               </ScrollView>
             ) : null}
           </View>
-        </KeyboardAvoidingView>
+        </View>
       </Modal>
     </View>
   );
@@ -408,6 +371,18 @@ export default function AdminVerificationDocsScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: COLORS.bg },
+  infoBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: COLORS.primarySoft,
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+    borderColor: '#C5DEC9',
+    padding: 11,
+    marginBottom: 12,
+  },
+  infoText: { flex: 1, fontSize: 12, fontFamily: FONTS.medium, color: COLORS.primary, lineHeight: 17 },
   searchWrap: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -471,19 +446,5 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   previewImg: { width: '100%', height: 240, borderRadius: RADIUS.sm },
-  fieldLabel: { fontSize: 12, fontFamily: FONTS.bold, color: COLORS.ink, marginBottom: 6 },
-  textArea: {
-    minHeight: 80,
-    borderRadius: RADIUS.sm,
-    backgroundColor: COLORS.bg,
-    borderWidth: 1,
-    borderColor: COLORS.line,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 13.5,
-    fontFamily: FONTS.medium,
-    color: COLORS.ink,
-    textAlignVertical: 'top',
-  },
   modalBtnRow: { flexDirection: 'row', gap: 10, marginTop: 16 },
 });

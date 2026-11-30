@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Keyboard,
   KeyboardAvoidingView,
   Linking,
@@ -23,6 +22,7 @@ import { useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { useAuth } from '../context/AuthContext';
+import { appAlert } from '../lib/alert';
 import { supabase } from '../lib/supabase';
 import {
   Button,
@@ -69,19 +69,24 @@ export default function SupportScreen() {
   const { session } = useAuth();
   const userId = session?.user?.id || null;
 
+  const validCatParam =
+    params.category && SUPPORT_CATEGORIES.some((c) => c.value === params.category)
+      ? params.category
+      : null;
+
   const [tab, setTab] = useState<TabKey>(
-    params.tab === 'new' || params.category ? 'new' : params.tab === 'faq' ? 'faq' : 'tickets'
+    params.tab === 'new' || validCatParam ? 'new' : params.tab === 'faq' ? 'faq' : 'tickets'
   );
 
   // Sync deep-link query params even if Support screen is already mounted
   useEffect(() => {
-    if (params.category) {
-      setCategory(params.category);
+    if (validCatParam) {
+      setCategory(validCatParam);
       setTab('new');
     } else if (params.tab === 'new' || params.tab === 'faq' || params.tab === 'tickets') {
       setTab(params.tab);
     }
-  }, [params.category, params.tab]);
+  }, [params.tab, validCatParam]);
 
   // Tickets state
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
@@ -90,7 +95,7 @@ export default function SupportScreen() {
 
   // New ticket form state
   const [subject, setSubject] = useState('');
-  const [category, setCategory] = useState<string>(params.category || 'ACCOUNT_PROBLEMS');
+  const [category, setCategory] = useState<string>(validCatParam || 'ACCOUNT_PROBLEMS');
   const [description, setDescription] = useState('');
   const [pickedAttachment, setPickedAttachment] = useState<{
     uri: string;
@@ -114,6 +119,9 @@ export default function SupportScreen() {
   const threadScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const threadNearBottomRef = useRef(true);
   const animatedSupportIdsRef = useRef<Set<string>>(new Set());
+  const threadReqIdRef = useRef(0);
+  const activeTicketIdRef = useRef<string | null>(null);
+  activeTicketIdRef.current = activeTicket?.id ?? null;
 
   const scrollThreadToBottom = useCallback((animated = true) => {
     requestAnimationFrame(() => {
@@ -177,7 +185,7 @@ export default function SupportScreen() {
               : -1;
             const nextMsgs =
               tempIdx !== -1
-                ? list.map((m, i) => (i === tempIdx ? incoming : m))
+                ? list.map((m, i) => (i === tempIdx ? { ...incoming, _stableKey: (m as any)._stableKey || m.id } : m))
                 : [...list, incoming];
             return { ...prev, support_messages: nextMsgs };
           });
@@ -194,6 +202,25 @@ export default function SupportScreen() {
             setUnreadThreadBelow((n) => n + 1);
             setShowThreadFab(true);
           }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'support_tickets',
+          filter: `id=eq.${ticketId}`,
+        },
+        (payload) => {
+          const updated = payload.new as Partial<SupportTicket> | undefined;
+          if (!updated?.status) return;
+          setActiveTicket((prev) =>
+            prev && prev.id === ticketId ? { ...prev, status: updated.status! } : prev
+          );
+          setTickets((prev) =>
+            prev.map((t) => (t.id === ticketId ? { ...t, status: updated.status! } : t))
+          );
         }
       )
       .subscribe();
@@ -226,6 +253,7 @@ export default function SupportScreen() {
 
   const openThread = async (ticketId: string) => {
     if (!userId) return;
+    const reqId = ++threadReqIdRef.current;
     animatedSupportIdsRef.current.clear();
     setShowThreadFab(false);
     setUnreadThreadBelow(0);
@@ -235,50 +263,67 @@ export default function SupportScreen() {
     setActiveTicket(existing);
     try {
       const full = await getSupportTicketDetail(userId, ticketId);
+      if (reqId !== threadReqIdRef.current) return;
       if (full) {
-        setActiveTicket(full);
-        // Update unread flag in list
+        const readNow = new Date().toISOString();
+        const markedMsgs = (full.support_messages || []).map((m) =>
+          m.is_from_admin && !m.read_at ? { ...m, read_at: readNow } : m
+        );
+        const normalized = { ...full, support_messages: markedMsgs };
+        setActiveTicket(normalized);
         setTickets((prev) =>
-          prev.map((t) => (t.id === full.id ? { ...t, support_messages: full.support_messages } : t))
+          prev.map((t) => (t.id === normalized.id ? { ...t, status: normalized.status, support_messages: markedMsgs } : t))
         );
         setTimeout(() => threadScrollRef.current?.scrollToEnd({ animated: false }), 70);
       }
+    } catch (e: any) {
+      if (reqId === threadReqIdRef.current) {
+        appAlert('Could not load ticket', e?.message || 'Please check your connection and try again.');
+      }
     } finally {
-      setLoadingThread(false);
+      if (reqId === threadReqIdRef.current) setLoadingThread(false);
     }
   };
 
   const handlePickImage = async () => {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) {
-      Alert.alert('Permission needed', 'Allow photo library access to attach a screenshot.');
-      return;
-    }
-    const res = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images'],
-      quality: 0.85,
-    });
-    if (!res.canceled && res.assets[0]) {
-      const a = res.assets[0];
-      const mime = a.mimeType || 'image/jpeg';
-      const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
-      setPickedAttachment({
-        uri: a.uri,
-        name: a.fileName || `screenshot.${ext}`,
-        mime,
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        appAlert('Permission needed', 'Allow photo library access to attach a screenshot.');
+        return;
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.85,
       });
+      if (!res.canceled && res.assets?.[0]) {
+        const a = res.assets[0];
+        if (a.fileSize && a.fileSize > 5 * 1024 * 1024) {
+          appAlert('File too large', 'Please pick an image smaller than 5 MB.');
+          return;
+        }
+        const mime = a.mimeType || 'image/jpeg';
+        const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+        setPickedAttachment({
+          uri: a.uri,
+          name: a.fileName || `screenshot.${ext}`,
+          mime,
+        });
+      }
+    } catch (e: any) {
+      appAlert('Photo picker unavailable', e?.message || 'Could not open your photo library.');
     }
   };
 
   const handleCreateTicket = async () => {
-    if (!userId) return;
+    if (!userId || submitting) return;
     if (!subject.trim() || !category || !description.trim()) {
-      Alert.alert('Missing fields', 'Please fill out Subject, Category, and Description.');
+      appAlert('Missing fields', 'Please fill out Subject, Category, and Description.');
       return;
     }
     setSubmitting(true);
+    let uploaded: { path: string; name: string; size: number; mime: string } | null = null;
     try {
-      let uploaded: { path: string; name: string; size: number; mime: string } | null = null;
       if (pickedAttachment) {
         uploaded = await uploadSupportAttachment(
           userId,
@@ -298,12 +343,15 @@ export default function SupportScreen() {
       setPickedAttachment(null);
       await loadTickets();
       setTab('tickets');
-      Alert.alert(
+      appAlert(
         'Ticket Submitted',
         `Your support ticket has been created${res.ticketId ? ` (#${res.ticketId.slice(0, 8)})` : ''}. Track admin replies in My Tickets.`
       );
     } catch (e: any) {
-      Alert.alert('Could not submit ticket', e?.message || 'Please try again.');
+      if (uploaded?.path) {
+        supabase.storage.from('support-attachments').remove([uploaded.path]).catch(() => {});
+      }
+      appAlert('Could not submit ticket', e?.message || 'Please try again.');
     } finally {
       setSubmitting(false);
     }
@@ -312,12 +360,17 @@ export default function SupportScreen() {
   const handleSendReply = async () => {
     const content = replyText.trim();
     if (!activeTicket || !content || sendingReply || !userId) return;
+    if (activeTicket.status === 'RESOLVED' || activeTicket.status === 'CLOSED') {
+      appAlert('Ticket closed', 'This ticket is already closed. Please open a new ticket if you still need help.');
+      return;
+    }
     const ticketId = activeTicket.id;
     const tempId = `temp-${Date.now()}`;
     animatedSupportIdsRef.current.add(tempId);
 
-    const optimisticMsg: SupportMessage = {
+    const optimisticMsg: SupportMessage & { _stableKey?: string } = {
       id: tempId,
+      _stableKey: tempId,
       sender_id: userId,
       content,
       is_from_admin: false,
@@ -338,7 +391,9 @@ export default function SupportScreen() {
       await replyToSupportTicket(ticketId, content);
       const refreshed = await getSupportTicketDetail(userId, ticketId);
       if (refreshed) {
-        setActiveTicket(refreshed);
+        if (activeTicketIdRef.current === ticketId) {
+          setActiveTicket(refreshed);
+        }
         setTickets((prev) =>
           prev.map((t) => (t.id === refreshed.id ? refreshed : t))
         );
@@ -354,7 +409,7 @@ export default function SupportScreen() {
           : prev
       );
       setReplyText(content);
-      Alert.alert('Reply failed', e?.message || 'Please try again.');
+      appAlert('Reply failed', e?.message || 'Please try again.');
     } finally {
       setSendingReply(false);
     }
@@ -365,7 +420,7 @@ export default function SupportScreen() {
       const url = await getSupportAttachmentUrl(path);
       await Linking.openURL(url);
     } catch (e: any) {
-      Alert.alert('Attachment error', e?.message || 'Could not open attachment.');
+      appAlert('Attachment error', e?.message || 'Could not open attachment.');
     }
   };
 
@@ -376,7 +431,7 @@ export default function SupportScreen() {
   return (
     <KeyboardAvoidingView
       style={styles.screen}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <StatusBar style="dark" />
       <ScreenHeader
@@ -599,7 +654,11 @@ export default function SupportScreen() {
               icon="mail-outline"
               variant="soft"
               small
-              onPress={() => Linking.openURL('mailto:admin@palitrento.online')}
+              onPress={() =>
+                Linking.openURL('mailto:admin@palitrento.online').catch(() => {
+                  appAlert('Email Support', 'Send an email to admin@palitrento.online');
+                })
+              }
             />
           </Card>
 
@@ -631,7 +690,7 @@ export default function SupportScreen() {
       >
         <KeyboardAvoidingView
           style={styles.modalScreen}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         >
           <ScreenHeader
             title={activeTicket?.subject || 'Ticket Details'}
@@ -705,7 +764,7 @@ export default function SupportScreen() {
                       const isOptimistic = msg.id.startsWith('temp-');
 
                       return (
-                        <View key={msg.id}>
+                        <View key={(msg as any)._stableKey || msg.id}>
                           {showDate ? <ChatDateSeparator label={showDate} /> : null}
                           <AnimatedMessageBubble
                             content={msg.content}

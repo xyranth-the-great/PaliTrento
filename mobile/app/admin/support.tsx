@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   KeyboardAvoidingView,
   Linking,
   Modal,
@@ -12,11 +11,14 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
+import { appAlert } from '../../lib/alert';
+import { useRequireRole } from '../../lib/guards';
 import { supabase } from '../../lib/supabase';
 import {
   adminGetSupportTicketDetail,
@@ -50,11 +52,13 @@ const STATUS_ACTIONS: {
   { value: 'IN_PROGRESS', label: 'In Progress' },
   { value: 'WAITING_FOR_USER', label: 'Waiting' },
   { value: 'RESOLVED', label: 'Resolve' },
-  { value: 'CLOSED', label: 'Close' },
+  { value: 'CLOSED', label: 'Close ticket' },
 ];
 
 export default function AdminSupportInboxScreen() {
   const insets = useSafeAreaInsets();
+  const { height: winHeight } = useWindowDimensions();
+  const { allowed, checking } = useRequireRole('admin');
   const [tickets, setTickets] = useState<AdminSupportTicket[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -66,6 +70,7 @@ export default function AdminSupportInboxScreen() {
 
   // Detail modal state
   const [activeTicket, setActiveTicket] = useState<AdminSupportTicket | null>(null);
+  const activeTicketIdRef = useRef<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [replyFocused, setReplyFocused] = useState(false);
@@ -73,11 +78,49 @@ export default function AdminSupportInboxScreen() {
   const [updatingStatus, setUpdatingStatus] = useState<string | null>(null);
   const detailScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const animatedAdminMsgIdsRef = useRef<Set<string>>(new Set());
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scheduleScrollEnd = useCallback((animated: boolean, delay = 80) => {
+    if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = setTimeout(() => {
+      detailScrollRef.current?.scrollToEnd({ animated });
+      scrollTimerRef.current = null;
+    }, delay);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+    };
+  }, []);
+
+  const closeTicketModal = useCallback(() => {
+    activeTicketIdRef.current = null;
+    setActiveTicket(null);
+  }, []);
+
+  const load = useCallback(async () => {
+    if (!allowed) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
+    setErrorMsg(null);
+    try {
+      setTickets(await adminGetSupportTickets());
+    } catch (e: any) {
+      setErrorMsg(e?.message || 'Could not load support tickets.');
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, [allowed]);
 
   // Live Realtime updates while admin has a ticket conversation open
   useEffect(() => {
     const ticketId = activeTicket?.id;
-    if (!ticketId) return;
+    if (!allowed || !ticketId) return;
+    let active = true;
     const ch = supabase
       .channel(`rn-admin-support-${ticketId}`)
       .on(
@@ -89,6 +132,7 @@ export default function AdminSupportInboxScreen() {
           filter: `ticket_id=eq.${ticketId}`,
         },
         (payload) => {
+          if (!active) return;
           const incoming = payload.new as NonNullable<AdminSupportTicket['support_messages']>[number];
           animatedAdminMsgIdsRef.current.add(incoming.id);
           setActiveTicket((prev) => {
@@ -106,30 +150,21 @@ export default function AdminSupportInboxScreen() {
                 : [...list, incoming];
             return { ...prev, support_messages: nextMsgs };
           });
-          setTimeout(() => detailScrollRef.current?.scrollToEnd({ animated: true }), 80);
+          scheduleScrollEnd(true, 80);
+          load();
         }
       )
       .subscribe();
     return () => {
+      active = false;
       supabase.removeChannel(ch);
     };
-  }, [activeTicket?.id]);
-
-  const load = useCallback(async () => {
-    setErrorMsg(null);
-    try {
-      setTickets(await adminGetSupportTickets());
-    } catch (e: any) {
-      setErrorMsg(e?.message || 'Could not load support tickets.');
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, []);
+  }, [activeTicket?.id, allowed, load, scheduleScrollEnd]);
 
   useEffect(() => {
+    if (!allowed) return;
     load();
-  }, [load]);
+  }, [allowed, load]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -150,18 +185,20 @@ export default function AdminSupportInboxScreen() {
 
   const openTicket = async (ticketId: string) => {
     animatedAdminMsgIdsRef.current.clear();
+    activeTicketIdRef.current = ticketId;
     setLoadingDetail(true);
     setReplyText('');
     try {
       const detail = await adminGetSupportTicketDetail(ticketId);
+      if (activeTicketIdRef.current !== ticketId) return;
       if (!detail) {
-        Alert.alert('Not found', 'Ticket could not be loaded.');
+        appAlert('Not found', 'Ticket could not be loaded.');
         return;
       }
       setActiveTicket(detail);
-      setTimeout(() => detailScrollRef.current?.scrollToEnd({ animated: false }), 90);
+      scheduleScrollEnd(false, 90);
     } catch (e: any) {
-      Alert.alert('Error', e?.message || 'Could not load ticket details.');
+      appAlert('Error', e?.message || 'Could not load ticket details.');
     } finally {
       setLoadingDetail(false);
     }
@@ -190,12 +227,14 @@ export default function AdminSupportInboxScreen() {
         ? { ...prev, support_messages: [...(prev.support_messages || []), optimisticMsg] }
         : prev
     );
-    setTimeout(() => detailScrollRef.current?.scrollToEnd({ animated: true }), 60);
+    scheduleScrollEnd(true, 60);
 
     try {
       await adminReplySupportTicket(ticketId, content);
       const refreshed = await adminGetSupportTicketDetail(ticketId);
-      if (refreshed) setActiveTicket(refreshed);
+      if (refreshed && activeTicketIdRef.current === ticketId) {
+        setActiveTicket(refreshed);
+      }
       load();
     } catch (e: any) {
       setActiveTicket((prev) =>
@@ -206,8 +245,8 @@ export default function AdminSupportInboxScreen() {
             }
           : prev
       );
-      setReplyText(content);
-      Alert.alert('Reply failed', e?.message || 'Could not send reply.');
+      if (activeTicketIdRef.current === ticketId) setReplyText(content);
+      appAlert('Reply failed', e?.message || 'Could not send reply.');
     } finally {
       setSendingReply(false);
     }
@@ -216,15 +255,18 @@ export default function AdminSupportInboxScreen() {
   const handleStatusChange = async (
     nextStatus: 'OPEN' | 'IN_PROGRESS' | 'WAITING_FOR_USER' | 'RESOLVED' | 'CLOSED'
   ) => {
-    if (!activeTicket) return;
+    if (!activeTicket || updatingStatus) return;
+    const ticketId = activeTicket.id;
     setUpdatingStatus(nextStatus);
     try {
-      await adminUpdateTicketStatus(activeTicket.id, nextStatus);
-      const refreshed = await adminGetSupportTicketDetail(activeTicket.id);
-      if (refreshed) setActiveTicket(refreshed);
+      await adminUpdateTicketStatus(ticketId, nextStatus);
+      const refreshed = await adminGetSupportTicketDetail(ticketId);
+      if (refreshed && activeTicketIdRef.current === ticketId) {
+        setActiveTicket(refreshed);
+      }
       await load();
     } catch (e: any) {
-      Alert.alert('Status update failed', e?.message || 'Could not update status.');
+      appAlert('Status update failed', e?.message || 'Could not update status.');
     } finally {
       setUpdatingStatus(null);
     }
@@ -235,12 +277,23 @@ export default function AdminSupportInboxScreen() {
       const url = await getSupportAttachmentUrl(path);
       await Linking.openURL(url);
     } catch (e: any) {
-      Alert.alert('Attachment unavailable', e?.message || 'Could not open attachment.');
+      appAlert('Attachment unavailable', e?.message || 'Could not open attachment.');
     }
   };
 
+  if (checking) {
+    return (
+      <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!allowed) return null;
+
   const isClosed =
     activeTicket?.status === 'RESOLVED' || activeTicket?.status === 'CLOSED';
+  const sheetMaxHeight = Math.max(360, Math.round(winHeight * 0.72));
 
   return (
     <View style={styles.screen}>
@@ -248,6 +301,7 @@ export default function AdminSupportInboxScreen() {
       <ScreenHeader
         title="Support inbox"
         subtitle={`${openCount} active • ${tickets.length} total`}
+        fallbackHref="/(tabs)/admin"
       />
 
       <ScrollView
@@ -391,20 +445,21 @@ export default function AdminSupportInboxScreen() {
       <Modal
         visible={Boolean(activeTicket)}
         transparent
+        statusBarTranslucent
         animationType="slide"
-        onRequestClose={() => setActiveTicket(null)}
+        onRequestClose={closeTicketModal}
       >
         <KeyboardAvoidingView
           style={{ flex: 1, justifyContent: 'flex-end' }}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         >
-          <Pressable style={styles.backdrop} onPress={() => setActiveTicket(null)} />
+          <Pressable style={styles.backdrop} onPress={closeTicketModal} />
           <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 14) + 8 }]}>
             <View style={styles.grabber} />
             {activeTicket ? (
               <ScrollView
                 ref={detailScrollRef}
-                style={{ maxHeight: 590 }}
+                style={{ maxHeight: sheetMaxHeight }}
                 keyboardShouldPersistTaps="handled"
                 showsVerticalScrollIndicator={false}
               >
@@ -578,7 +633,7 @@ export default function AdminSupportInboxScreen() {
                 <Button
                   title="Close"
                   variant="outline"
-                  onPress={() => setActiveTicket(null)}
+                  onPress={closeTicketModal}
                   style={{ marginTop: 14 }}
                 />
               </ScrollView>

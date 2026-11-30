@@ -124,6 +124,8 @@ export function DemoPaymentModal({
   const [countdown, setCountdown] = useState(3);
   const [errorMsg, setErrorMsg] = useState('');
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const mountedRef = useRef(true);
+  const doneCalledRef = useRef(false);
 
   const clearTimer = () => {
     if (timerRef.current) {
@@ -133,8 +135,17 @@ export function DemoPaymentModal({
   };
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimer();
+    };
+  }, []);
+
+  useEffect(() => {
     if (config) {
       clearTimer();
+      doneCalledRef.current = false;
       setStep('qr');
       setCountdown(3);
       setErrorMsg('');
@@ -144,14 +155,31 @@ export function DemoPaymentModal({
     return clearTimer;
   }, [config]);
 
+  const finishSuccessOnce = (activeConfig: DemoPaymentConfig | null) => {
+    clearTimer();
+    if (doneCalledRef.current) {
+      onClose();
+      return;
+    }
+    doneCalledRef.current = true;
+    const after = activeConfig?.onDone;
+    onClose();
+    after?.();
+  };
+
   const handleSimulatePay = () => {
     if (!config || step === 'processing') return;
+    const activeConfig = config;
     clearTimer();
     setStep('processing');
     let left = 3;
     setCountdown(left);
 
     timerRef.current = setInterval(async () => {
+      if (!mountedRef.current) {
+        clearTimer();
+        return;
+      }
       left -= 1;
       if (left > 0) {
         setCountdown(left);
@@ -159,22 +187,25 @@ export function DemoPaymentModal({
       }
       clearTimer();
       try {
-        await config.onPay();
+        await activeConfig.onPay();
+        if (!mountedRef.current) return;
         setStep('success');
         let closeLeft = 4;
         setCountdown(closeLeft);
         timerRef.current = setInterval(() => {
+          if (!mountedRef.current) {
+            clearTimer();
+            return;
+          }
           closeLeft -= 1;
           if (closeLeft <= 0) {
-            clearTimer();
-            const after = config.onDone;
-            onClose();
-            after?.();
+            finishSuccessOnce(activeConfig);
           } else {
             setCountdown(closeLeft);
           }
         }, 1000);
       } catch (e: any) {
+        if (!mountedRef.current) return;
         setErrorMsg(e?.message || 'Could not complete this payment. Please try again.');
         setStep('error');
       }
@@ -182,14 +213,15 @@ export function DemoPaymentModal({
   };
 
   const handleFinishNow = () => {
-    clearTimer();
-    const after = config?.onDone;
-    onClose();
-    after?.();
+    finishSuccessOnce(config);
   };
 
   const handleCancel = () => {
     if (step === 'processing') return;
+    if (step === 'success') {
+      finishSuccessOnce(config);
+      return;
+    }
     clearTimer();
     onClose();
   };
@@ -197,7 +229,7 @@ export function DemoPaymentModal({
   if (!config) return null;
 
   return (
-    <Modal visible transparent animationType="fade" onRequestClose={handleCancel}>
+    <Modal visible transparent statusBarTranslucent animationType="fade" onRequestClose={handleCancel}>
       <View style={styles.backdrop}>
         <Pressable style={styles.scrim} onPress={handleCancel} />
         <View style={styles.card}>

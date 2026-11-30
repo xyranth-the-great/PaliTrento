@@ -12,6 +12,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { CATS } from '../../lib/constants';
+import { useRequireRole } from '../../lib/guards';
 import { adminGetReportsOverview, AdminReportsOverview } from '../../lib/admin';
 import { Button, Card, EmptyState, ScreenHeader, SectionLabel } from '../../components/ui';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
@@ -19,6 +20,7 @@ import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
 export default function AdminReportsOverviewScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const { allowed, checking } = useRequireRole('admin');
 
   const [data, setData] = useState<AdminReportsOverview | null>(null);
   const [loading, setLoading] = useState(true);
@@ -26,6 +28,11 @@ export default function AdminReportsOverviewScreen() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const load = useCallback(async () => {
+    if (!allowed) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
     setErrorMsg(null);
     try {
       setData(await adminGetReportsOverview());
@@ -35,11 +42,22 @@ export default function AdminReportsOverviewScreen() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [allowed]);
 
   useEffect(() => {
+    if (!allowed) return;
     load();
-  }, [load]);
+  }, [allowed, load]);
+
+  if (checking) {
+    return (
+      <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!allowed) return null;
 
   const cappedTotal = data ? data.withinCap + data.overCap : 0;
   const compliancePct = cappedTotal > 0 && data ? Math.round((data.withinCap / cappedTotal) * 100) : 100;
@@ -52,6 +70,7 @@ export default function AdminReportsOverviewScreen() {
       <ScreenHeader
         title="Platform overview"
         subtitle="Municipality of Trento marketplace stats"
+        fallbackHref="/(tabs)/admin"
       />
 
       <ScrollView
@@ -279,7 +298,8 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: COLORS.bg },
   kpiGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
   kpiTile: {
-    width: '48.4%',
+    flexBasis: '47%',
+    flexGrow: 1,
     backgroundColor: COLORS.card,
     borderRadius: RADIUS.lg,
     borderWidth: 1,

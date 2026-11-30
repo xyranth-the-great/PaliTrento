@@ -1,8 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  AccessibilityInfo,
   Animated,
-  AppState,
   Easing,
   LayoutChangeEvent,
   StyleProp,
@@ -11,8 +9,8 @@ import {
   ViewStyle,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
-import * as Battery from 'expo-battery';
 import { IS_LOW_END_ANDROID } from '../../lib/perf';
+import { useMotionAllowed } from '../../lib/motionPolicy';
 import { PREMIUM_LIQUID } from './tokens';
 
 export interface PremiumChromeProps {
@@ -44,6 +42,7 @@ function ChromeLayers({
   loopSeconds,
   still,
   visible,
+  phaseOffset = 0,
 }: {
   width: number;
   height: number;
@@ -51,6 +50,7 @@ function ChromeLayers({
   loopSeconds: number;
   still: boolean;
   visible: boolean;
+  phaseOffset?: number;
 }) {
   const size = Math.max(width, height);
   const layerWidth = size * PREMIUM_LIQUID.layerWidthFactor;
@@ -58,56 +58,20 @@ function ChromeLayers({
   const tileHeight = size * PREMIUM_LIQUID.tileHeightFactor;
   const halfTile = tileHeight / 2;
 
-  const y1 = useRef(new Animated.Value(halfTile)).current;
-  const y2 = useRef(new Animated.Value(-halfTile)).current;
-  const [appActive, setAppActive] = useState(AppState.currentState === 'active');
-  const [reduceMotion, setReduceMotion] = useState(false);
-  const [lowPower, setLowPower] = useState(false);
+  const normalizedPhase = ((phaseOffset % 1) + 1) % 1;
+  const phaseShift = normalizedPhase * tileHeight;
+  const startY1 = halfTile - phaseShift;
+  const startY2 = -halfTile + phaseShift;
+
+  const y1 = useRef(new Animated.Value(startY1)).current;
+  const y2 = useRef(new Animated.Value(startY2)).current;
+  const motionAllowed = useMotionAllowed(!still && visible);
   const [budgetAvailable, setBudgetAvailable] = useState(false);
   const reserved = useRef(false);
 
   useEffect(() => {
-    let mounted = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((enabled) => {
-        if (mounted) setReduceMotion(Boolean(enabled));
-      })
-      .catch(() => {
-        if (mounted) setReduceMotion(false);
-      });
-
-    if (typeof Battery.isLowPowerModeEnabledAsync === 'function') {
-      Battery.isLowPowerModeEnabledAsync()
-        .then((enabled) => {
-          if (mounted) setLowPower(Boolean(enabled));
-        })
-        .catch(() => {});
-    }
-
-    const motionSub = AccessibilityInfo.addEventListener('reduceMotionChanged', (enabled) => {
-      if (mounted) setReduceMotion(Boolean(enabled));
-    });
-    const appSub = AppState.addEventListener('change', (state) => {
-      if (mounted) setAppActive(state === 'active');
-    });
-    const lowPowerSub =
-      typeof Battery.addLowPowerModeListener === 'function'
-        ? Battery.addLowPowerModeListener((e) => {
-            if (mounted) setLowPower(Boolean(e?.lowPowerMode));
-          })
-        : null;
-
-    return () => {
-      mounted = false;
-      motionSub.remove();
-      appSub.remove();
-      lowPowerSub?.remove();
-    };
-  }, []);
-
-  useEffect(() => {
     const instanceCap = IS_LOW_END_ANDROID ? 4 : PREMIUM_LIQUID.maxAnimatedInstances;
-    if (!still && visible) {
+    if (!still && visible && motionAllowed) {
       if (!reserved.current && animatedInstances < instanceCap) {
         animatedInstances += 1;
         reserved.current = true;
@@ -131,9 +95,9 @@ function ChromeLayers({
         reserved.current = false;
       }
     };
-  }, [still, visible]);
+  }, [still, visible, motionAllowed]);
 
-  const animate = !still && visible && budgetAvailable && appActive && !reduceMotion && !lowPower;
+  const animate = !still && visible && budgetAvailable && motionAllowed;
 
   useEffect(() => {
     if (!animate) {
@@ -142,19 +106,19 @@ function ChromeLayers({
       return;
     }
 
-    y1.setValue(halfTile);
-    y2.setValue(-halfTile);
+    y1.setValue(startY1);
+    y2.setValue(startY2);
 
     const first = Animated.loop(
       Animated.sequence([
         Animated.timing(y1, {
-          toValue: -halfTile,
+          toValue: startY1 - tileHeight,
           duration: loopSeconds * 1000,
           easing: Easing.linear,
           useNativeDriver: true,
         }),
         Animated.timing(y1, {
-          toValue: halfTile,
+          toValue: startY1,
           duration: 0,
           useNativeDriver: true,
         }),
@@ -164,13 +128,13 @@ function ChromeLayers({
     const second = Animated.loop(
       Animated.sequence([
         Animated.timing(y2, {
-          toValue: halfTile,
+          toValue: startY2 + tileHeight,
           duration: loopSeconds * 1000 * PREMIUM_LIQUID.layerTwoDurationFactor,
           easing: Easing.linear,
           useNativeDriver: true,
         }),
         Animated.timing(y2, {
-          toValue: -halfTile,
+          toValue: startY2,
           duration: 0,
           useNativeDriver: true,
         }),
@@ -183,7 +147,7 @@ function ChromeLayers({
       first.stop();
       second.stop();
     };
-  }, [animate, halfTile, loopSeconds, y1, y2]);
+  }, [animate, loopSeconds, startY1, startY2, tileHeight, y1, y2]);
 
   const common = {
     width: layerWidth,
@@ -255,6 +219,7 @@ export function PremiumChrome({
   loopSeconds = PREMIUM_LIQUID.defaultLoopSeconds,
   still = false,
   visible = true,
+  phaseOffset = 0,
   style,
   contentStyle,
   children,
@@ -289,6 +254,7 @@ export function PremiumChrome({
             loopSeconds={loopSeconds}
             still={still}
             visible={visible}
+            phaseOffset={phaseOffset}
           />
         ) : null}
       </View>
@@ -313,6 +279,7 @@ export function PremiumChrome({
           loopSeconds={loopSeconds}
           still={still}
           visible={visible}
+          phaseOffset={phaseOffset}
         />
       ) : null}
       {children ? <View style={[styles.content, contentStyle]}>{children}</View> : null}

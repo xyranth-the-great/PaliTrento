@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Image,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -18,6 +19,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
+import { appAlert } from '../../lib/alert';
+import { useRequireRole } from '../../lib/guards';
 import { supabase } from '../../lib/supabase';
 import { CATS, peso, PRODUCT_CATEGORY_LABELS, UNITS } from '../../lib/constants';
 import { getProductImages, Product, Store } from '../../lib/data';
@@ -112,6 +115,7 @@ export default function SellerDashboard() {
   const insets = useSafeAreaInsets();
   const params = useLocalSearchParams<{ tab?: string }>();
   const { session } = useAuth();
+  const { allowed, checking } = useRequireRole('business_owner');
   const userId = session?.user?.id;
 
   const [store, setStore] = useState<(Store & Record<string, any>) | null>(null);
@@ -127,9 +131,30 @@ export default function SellerDashboard() {
   const [tab, setTab] = useState<Tab>('orders');
   const [filter, setFilter] = useState<OrderFilter>('active');
   const [busyOrder, setBusyOrder] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [cancelTarget, setCancelTarget] = useState<SellerOrder | null>(null);
   const [cancelReason, setCancelReason] = useState('');
   const [paymentConfig, setPaymentConfig] = useState<DemoPaymentConfig | null>(null);
+  const [, setCountdownTick] = useState(0);
+
+  const prevUserIdRef = useRef<string | undefined>(userId);
+
+  useEffect(() => {
+    if (prevUserIdRef.current !== userId) {
+      prevUserIdRef.current = userId;
+      setStore(null);
+      setProducts([]);
+      setOrders([]);
+      setSub(null);
+      setDisplayStatus(null);
+      setCompliance(null);
+      setLockedProducts([]);
+      setCancelTarget(null);
+      setCancelReason('');
+      setPaymentConfig(null);
+      setLoading(Boolean(userId));
+    }
+  }, [userId]);
 
   useEffect(() => {
     if (
@@ -143,10 +168,12 @@ export default function SellerDashboard() {
     }
   }, [params.tab]);
 
-  const lastLoadedRef = useRef<{ userId: string | null; at: number }>({ userId: null, at: 0 });
-
   const load = useCallback(async () => {
-    if (!userId) return;
+    if (!allowed || !userId) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
     try {
       const s = await getMyStore(userId);
       setStore(s);
@@ -165,49 +192,70 @@ export default function SellerDashboard() {
         setDisplayStatus(ds);
         setCompliance(comp);
         setLockedProducts(locked);
+      } else {
+        setProducts([]);
+        setOrders([]);
+        setSub(null);
+        setDisplayStatus(null);
+        setCompliance(null);
+        setLockedProducts([]);
       }
-      lastLoadedRef.current = { userId, at: Date.now() };
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [userId]);
+  }, [allowed, userId]);
 
   useFocusEffect(
     useCallback(() => {
-      if (
-        lastLoadedRef.current.userId === userId &&
-        Date.now() - lastLoadedRef.current.at < 10_000
-      ) {
-        return;
-      }
+      if (!allowed || !userId) return;
       load();
-    }, [load, userId])
+    }, [allowed, load, userId])
   );
 
   useEffect(() => {
-    if (!store?.id) return;
+    if (!allowed || !store?.id) return;
+    let active = true;
     const ch = supabase
       .channel(`rn-seller-orders-${store.id}`)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'orders', filter: `store_id=eq.${store.id}` },
         () => {
-          getStoreOrders(store.id).then(setOrders);
-          getStoreProducts(store.id).then(setProducts);
+          getStoreOrders(store.id).then((o) => {
+            if (active) setOrders(o);
+          });
+          getStoreProducts(store.id).then((p) => {
+            if (active) setProducts(p);
+          });
         }
       )
       .subscribe();
     return () => {
+      active = false;
       supabase.removeChannel(ch);
     };
-  }, [store?.id]);
+  }, [allowed, store?.id]);
+
+  // Keep 72-hour pickup countdowns ticking while any order is ready for pickup
+  const hasReadyOrder = useMemo(
+    () => orders.some((o) => o.status === 'READY_FOR_PICKUP'),
+    [orders]
+  );
+  useEffect(() => {
+    if (!hasReadyOrder) return;
+    const id = setInterval(() => setCountdownTick((t) => t + 1), 30_000);
+    return () => clearInterval(id);
+  }, [hasReadyOrder]);
 
   const stats = useMemo(() => computeStats(products, orders), [products, orders]);
   const analytics = useMemo(() => computeDetailedAnalytics(products, orders), [products, orders]);
   const premium = isPremiumActive(sub);
   const used = freeListingsUsed(sub, products.length);
   const manageable = canManageProducts(store);
+  const isPubliclyLive = Boolean(
+    manageable && !store?.is_suspended && !store?.marketplace_removed_at
+  );
   const lockedIdSet = useMemo(
     () => new Set(lockedProducts.map((l) => l.product_id)),
     [lockedProducts]
@@ -222,23 +270,23 @@ export default function SellerDashboard() {
 
   const advanceOrder = async (order: SellerOrder) => {
     const next = NEXT_ACTION[order.status];
-    if (!next) return;
+    if (!next || busyOrder) return;
     setBusyOrder(order.id);
     try {
       await updateOrderStatus(order.id, next.status);
       await load();
     } catch (e: any) {
-      Alert.alert('Could not update order', e?.message || 'Please try again.');
+      appAlert('Could not update order', e?.message || 'Please try again.');
     } finally {
       setBusyOrder(null);
     }
   };
 
   const submitCancel = async () => {
-    if (!cancelTarget) return;
+    if (!cancelTarget || busyOrder) return;
     const reason = cancelReason.trim();
     if (!reason) {
-      Alert.alert('Reason required', 'Tell the customer why this reservation is cancelled.');
+      appAlert('Reason required', 'Tell the customer why this reservation is cancelled.');
       return;
     }
     setBusyOrder(cancelTarget.id);
@@ -248,37 +296,45 @@ export default function SellerDashboard() {
       setCancelReason('');
       await load();
     } catch (e: any) {
-      Alert.alert('Could not cancel', e?.message || 'Please try again.');
+      appAlert('Could not cancel', e?.message || 'Please try again.');
     } finally {
       setBusyOrder(null);
     }
   };
 
   const confirmDelete = (p: Product) => {
-    Alert.alert('Delete product?', `"${p.name}" will be removed from your store.`, [
-      { text: 'Keep', style: 'cancel' },
-      {
-        text: 'Delete',
-        style: 'destructive',
-        onPress: async () => {
-          try {
-            await deleteProduct(p);
-            await load();
-          } catch (e: any) {
-            Alert.alert('Could not delete', e?.message || 'Please try again.');
-          }
+    if (deletingId) return;
+    appAlert(
+      'Delete product?',
+      `"${p.name}" and any reservations or chats linked to it will be permanently removed.`,
+      [
+        { text: 'Keep', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            setDeletingId(p.id);
+            try {
+              await deleteProduct(p);
+              await load();
+            } catch (e: any) {
+              appAlert('Could not delete', e?.message || 'Please try again.');
+            } finally {
+              setDeletingId(null);
+            }
+          },
         },
-      },
-    ]);
+      ]
+    );
   };
 
   const startAddProduct = () => {
     if (!manageable) {
-      Alert.alert('Store not approved yet', 'You can add products after Admin approves your store.');
+      appAlert('Store not approved yet', 'You can add products after Admin approves your store.');
       return;
     }
     if (!premium && used >= FREE_LISTING_QUOTA) {
-      Alert.alert(
+      appAlert(
         'Free listings used up',
         `You've used all ${FREE_LISTING_QUOTA} free listings. Each extra product is a ₱1 demo payment, or upgrade to Premium for unlimited listings.`,
         [
@@ -295,13 +351,15 @@ export default function SellerDashboard() {
     router.push('/seller/product-form');
   };
 
-  if (loading) {
+  if (checking || loading) {
     return (
       <View style={[styles.screen, styles.center]}>
         <ActivityIndicator size="large" color={COLORS.primary} />
       </View>
     );
   }
+
+  if (!allowed) return null;
 
   if (!store) {
     return (
@@ -372,13 +430,15 @@ export default function SellerDashboard() {
                 <Text style={styles.viewLinkText}>QR Standee</Text>
               </Pressable>
             )}
-            <Pressable
-              onPress={() => router.push({ pathname: '/store/[trn]', params: { trn: store.trn_code } })}
-              style={styles.viewLink}
-            >
-              <Text style={styles.viewLinkText}>Public</Text>
-              <Ionicons name="open-outline" size={13} color={COLORS.primary} />
-            </Pressable>
+            {isPubliclyLive && (
+              <Pressable
+                onPress={() => router.push({ pathname: '/store/[trn]', params: { trn: store.trn_code } })}
+                style={styles.viewLink}
+              >
+                <Text style={styles.viewLinkText}>Public</Text>
+                <Ionicons name="open-outline" size={13} color={COLORS.primary} />
+              </Pressable>
+            )}
           </View>
         </View>
 
@@ -491,7 +551,11 @@ export default function SellerDashboard() {
                 {filteredOrders.map((o) => {
                   const meta = ORDER_STATUS[o.status] || ORDER_STATUS.PENDING;
                   const next = NEXT_ACTION[o.status];
-                  const unit = UNITS[o.products?.unit || ''] || o.products?.unit || 'pc';
+                  const unit = (UNITS[o.products?.unit || ''] || o.products?.unit || 'pc').replace(/^per\s+/i, '');
+                  const lockedUnitPrice =
+                    o.quantity > 0
+                      ? Number(o.total_price || 0) / o.quantity
+                      : Number(o.products?.current_price || 0);
                   const live = o.status !== 'CANCELLED' && o.status !== 'EXPIRED';
                   const pickup =
                     o.status === 'READY_FOR_PICKUP' ? getPickupCountdown(o.ready_at) : null;
@@ -514,7 +578,7 @@ export default function SellerDashboard() {
                       </View>
                       <View style={styles.orderLine}>
                         <Text style={styles.orderQty}>
-                          {o.quantity} {unit} × {peso(o.products?.current_price || 0)}
+                          {o.quantity} {unit} × {peso(lockedUnitPrice)}
                           {o.payment_method
                             ? ` • ${o.payment_method === 'GCASH' ? 'GCash' : 'Cash'}`
                             : ''}
@@ -591,6 +655,7 @@ export default function SellerDashboard() {
                               title="Cancel"
                               variant="danger"
                               small
+                              disabled={busyOrder === o.id}
                               onPress={() => {
                                 setCancelReason('');
                                 setCancelTarget(o);
@@ -722,7 +787,9 @@ export default function SellerDashboard() {
                           </Text>
                           <View style={styles.prodMetaRow}>
                             <Text style={styles.prodPrice}>{peso(p.current_price)}</Text>
-                            <Text style={styles.cardSub}>/{UNITS[p.unit] || p.unit}</Text>
+                            <Text style={styles.cardSub}>
+                              /{(UNITS[p.unit] || p.unit).replace(/^per\s+/i, '')}
+                            </Text>
                             <StatusPill
                               label={
                                 out
@@ -751,17 +818,25 @@ export default function SellerDashboard() {
                             onPress={() =>
                               router.push({ pathname: '/seller/product-form', params: { id: p.id } })
                             }
-                            style={styles.iconBtn}
-                            disabled={!manageable}
+                            style={[styles.iconBtn, (!manageable || Boolean(deletingId)) && { opacity: 0.45 }]}
+                            disabled={!manageable || Boolean(deletingId)}
                           >
                             <Ionicons name="create-outline" size={17} color={COLORS.primary} />
                           </Pressable>
                           <Pressable
                             onPress={() => confirmDelete(p)}
-                            style={[styles.iconBtn, { backgroundColor: COLORS.badBg }]}
-                            disabled={!manageable}
+                            style={[
+                              styles.iconBtn,
+                              { backgroundColor: COLORS.badBg },
+                              (!manageable || Boolean(deletingId)) && { opacity: 0.45 },
+                            ]}
+                            disabled={!manageable || Boolean(deletingId)}
                           >
-                            <Ionicons name="trash-outline" size={16} color={COLORS.bad} />
+                            {deletingId === p.id ? (
+                              <ActivityIndicator size="small" color={COLORS.bad} />
+                            ) : (
+                              <Ionicons name="trash-outline" size={16} color={COLORS.bad} />
+                            )}
                           </Pressable>
                         </View>
                       </View>
@@ -806,41 +881,55 @@ export default function SellerDashboard() {
       <Modal
         visible={!!cancelTarget}
         transparent
+        statusBarTranslucent
         animationType="slide"
-        onRequestClose={() => setCancelTarget(null)}
+        onRequestClose={() => {
+          if (!busyOrder) setCancelTarget(null);
+        }}
       >
-        <Pressable style={styles.backdrop} onPress={() => setCancelTarget(null)} />
-        <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 16) + 8 }]}>
-          <View style={styles.grabber} />
-          <Text style={styles.sheetTitle}>Cancel reservation</Text>
-          <Text style={styles.sheetSub}>
-            {cancelTarget?.products?.name} for {cancelTarget?.buyer_name || 'customer'}. The held
-            stock will be released.
-          </Text>
-          <TextInput
-            value={cancelReason}
-            onChangeText={setCancelReason}
-            placeholder="Reason (e.g. item no longer available)"
-            placeholderTextColor={COLORS.muted}
-            multiline
-            style={styles.sheetInput}
+        <KeyboardAvoidingView
+          style={{ flex: 1, justifyContent: 'flex-end' }}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
+          <Pressable
+            style={styles.backdrop}
+            onPress={() => {
+              if (!busyOrder) setCancelTarget(null);
+            }}
           />
-          <View style={styles.actions}>
-            <Button
-              title="Keep order"
-              variant="outline"
-              onPress={() => setCancelTarget(null)}
-              style={{ flex: 1 }}
+          <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 16) + 8 }]}>
+            <View style={styles.grabber} />
+            <Text style={styles.sheetTitle}>Cancel reservation</Text>
+            <Text style={styles.sheetSub}>
+              {cancelTarget?.products?.name} for {cancelTarget?.buyer_name || 'customer'}. The held
+              stock will be released.
+            </Text>
+            <TextInput
+              value={cancelReason}
+              onChangeText={setCancelReason}
+              placeholder="Reason (e.g. item no longer available)"
+              placeholderTextColor={COLORS.muted}
+              multiline
+              style={styles.sheetInput}
             />
-            <Button
-              title="Cancel order"
-              variant="danger"
-              loading={!!cancelTarget && busyOrder === cancelTarget.id}
-              onPress={submitCancel}
-              style={{ flex: 1 }}
-            />
+            <View style={styles.actions}>
+              <Button
+                title="Keep order"
+                variant="outline"
+                disabled={Boolean(busyOrder)}
+                onPress={() => setCancelTarget(null)}
+                style={{ flex: 1 }}
+              />
+              <Button
+                title="Cancel order"
+                variant="danger"
+                loading={!!cancelTarget && busyOrder === cancelTarget.id}
+                onPress={submitCancel}
+                style={{ flex: 1 }}
+              />
+            </View>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* Demo QR Checkout Modal */}
@@ -854,11 +943,13 @@ const styles = StyleSheet.create({
   center: { alignItems: 'center', justifyContent: 'center' },
   titleRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
     marginBottom: 14,
   },
-  topLinks: { flexDirection: 'row', gap: 7 },
+  topLinks: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 7 },
   pageTitle: {
     fontSize: 22,
     fontFamily: FONTS.extrabold,
@@ -926,7 +1017,8 @@ const styles = StyleSheet.create({
   quotaTagText: { fontSize: 11.5, fontFamily: FONTS.bold, color: '#FBC14E' },
   statsGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 14 },
   statTile: {
-    width: '48.4%',
+    flexBasis: '47%',
+    flexGrow: 1,
     backgroundColor: COLORS.card,
     borderRadius: RADIUS.lg,
     borderWidth: 1,

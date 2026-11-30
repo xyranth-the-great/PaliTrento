@@ -32,7 +32,6 @@ let initialized = false;
  */
 export async function initNativeNotifications(): Promise<void> {
   if (Platform.OS === 'web' || initialized) return;
-  initialized = true;
 
   try {
     const Notifications = await import('expo-notifications');
@@ -105,6 +104,7 @@ export async function initNativeNotifications(): Promise<void> {
         }),
       ]);
     }
+    initialized = true;
   } catch (e) {
     console.warn('[push] initNativeNotifications error:', e);
   }
@@ -254,7 +254,7 @@ export async function registerDevicePushToken(userId: string): Promise<PushRegis
       return {
         status: 'firebase_not_configured',
         token: null,
-        message: 'Local & live alerts ready. Add google-services.json to enable background FCM.',
+        message: 'Live in-app alerts are active. Background push is unavailable on this build.',
       };
     }
     return {
@@ -301,27 +301,26 @@ export async function saveDevicePushToken(
         return {
           status: 'token_local_only',
           token,
-          message:
-            'FCM token obtained on device. Run docs/batch6-mobile-push-migration.sql in Supabase to sync.',
+          message: 'Device notifications are active locally. Background sync is temporarily unavailable.',
         };
       }
       return {
         status: 'token_local_only',
         token,
-        message: `FCM token active locally (sync pending: ${error.message})`,
+        message: 'Device notifications are active locally; background sync will retry automatically.',
       };
     }
 
     return {
       status: 'registered',
       token,
-      message: 'Background FCM push active and synced.',
+      message: 'Push notifications are active on this device.',
     };
   } catch (e: any) {
     return {
       status: 'token_local_only',
       token,
-      message: e?.message || 'FCM token active on device.',
+      message: e?.message || 'Device notifications are active.',
     };
   }
 }
@@ -330,15 +329,17 @@ export async function unregisterDevicePushToken(userId: string): Promise<void> {
   try {
     const cached = await AsyncStorage.getItem(FCM_TOKEN_STORAGE_KEY);
     if (cached) {
-      await supabase
+      const { error } = await supabase
         .from('mobile_push_tokens')
         .delete()
         .eq('user_id', userId)
         .eq('token', cached);
-      await AsyncStorage.removeItem(FCM_TOKEN_STORAGE_KEY);
+      if (!error || error.code === '42P01' || error.code === 'PGRST205') {
+        await AsyncStorage.removeItem(FCM_TOKEN_STORAGE_KEY);
+      }
     }
   } catch {
-    // Non-fatal if table does not exist yet
+    // Non-fatal if offline or table does not exist yet
   }
 }
 

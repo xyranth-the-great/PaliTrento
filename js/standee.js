@@ -1,5 +1,5 @@
 import { renderChrome, $, esc, CATS, PAY, badges, hours, isOpen } from './ui.js';
-import { getSessionWithStatus, checkAuthErrorParams } from './auth.js';
+import { getSessionWithStatus, checkAuthErrorParams, getCachedProfile } from './auth.js';
 import { supabase } from './supabase.js';
 import { generateQRCode, generateQRCodeDataURL } from './qrcode.js';
 import { createPDFGenerator } from './pdf-generator.js';
@@ -7,6 +7,7 @@ import { isSupabaseConfigured } from './auth.js';
 
 const urlParams = new URLSearchParams(window.location.search);
 const storeId = urlParams.get('storeId');
+const storeTrn = urlParams.get('trn');
 const contentEl = $('#standee-content');
 const loadingMsg = $('#loading-msg');
 const errorMsg = $('#error-msg');
@@ -41,17 +42,33 @@ async function init() {
     window.location.replace(redirectUrl);
     return;
   }
-  if (!session) {
-    window.location.href = '/login/';
+
+  currentSession = session || null;
+
+  // Support public standee printing via ?trn=<TRN_CODE> for approved stores (used by mobile app)
+  if (storeTrn && !storeId) {
+    const currentProfile = session ? (profile || await getCachedProfile(session.user.id)) : null;
+    renderChrome('/standee/', session, currentProfile);
+    const loaded = await loadStoreByTrn(storeTrn);
+    if (!loaded) return;
+    await initQRCode();
+    bindEvents();
+    contentEl.style.display = 'block';
+    loadingMsg.style.display = 'none';
+    console.log('[Standee] Public TRN initialization complete');
     return;
   }
 
-  currentSession = session;
+  if (!session) {
+    window.location.href = `/login/?redirect=${encodeURIComponent(window.location.href)}`;
+    return;
+  }
 
   // profile is already from getSessionWithStatus, but fetch if missing
   const currentProfile = profile || await getCachedProfile(session.user.id);
   renderChrome('/standee/', session, currentProfile);
 
+  let loaded = false;
   if (!storeId) {
     // Fallback: try to find store owned by current user
     console.log('[Standee] No storeId in URL, looking up user store...');
@@ -59,6 +76,8 @@ async function init() {
       .from('stores')
       .select('*')
       .eq('user_id', currentSession.user.id)
+      .order('created_at', { ascending: false })
+      .limit(1)
       .maybeSingle();
 
     if (userStoreError || !userStore) {
@@ -67,15 +86,45 @@ async function init() {
     }
     // Use this store's ID
     window.history.replaceState(null, '', `/standee/?storeId=${userStore.id}`);
-    await loadStore(userStore.id);
+    loaded = await loadStore(userStore.id);
   } else {
-    await loadStore();
+    loaded = await loadStore();
   }
+  if (!loaded) return;
   await initQRCode();
   bindEvents();
   contentEl.style.display = 'block';
   loadingMsg.style.display = 'none';
   console.log('[Standee] Initialization complete');
+}
+
+async function loadStoreByTrn(trn) {
+  const { data: store, error } = await supabase
+    .from('stores')
+    .select('*')
+    .eq('trn_code', trn)
+    .maybeSingle();
+
+  if (error || !store) {
+    showError('Store not found or not publicly available yet.');
+    return false;
+  }
+
+  const isOwner = Boolean(currentSession?.user?.id && store.user_id === currentSession.user.id);
+  const isApprovedPublic =
+    (store.approval_status === 'APPROVED' || store.verification_status === 'VERIFIED') &&
+    !store.is_suspended &&
+    !store.marketplace_removed_at;
+
+  if (!isOwner && !isApprovedPublic) {
+    showError('This store standee is only available once the store is approved and active.');
+    return false;
+  }
+
+  currentStore = store;
+  renderStoreInfo();
+  await initMapCapture();
+  return true;
 }
 
 async function loadStore(explicitStoreId = null) {
@@ -88,18 +137,19 @@ async function loadStore(explicitStoreId = null) {
 
   if (error || !store) {
     showError('Store not found');
-    return;
+    return false;
   }
 
   // Verify ownership
   if (store.user_id !== currentSession.user.id) {
     showError('You do not own this store');
-    return;
+    return false;
   }
 
   currentStore = store;
   renderStoreInfo();
   await initMapCapture();
+  return true;
 }
 
 function renderStoreInfo() {

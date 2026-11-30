@@ -65,11 +65,16 @@ export function PremiumUpgradeSheet({
     return () => clearTimeout(timer);
   }, [visible]);
 
-  const handleUpgradePress = () => {
+  const handleUpgradePress = async () => {
     if (submitLockRef.current || busy) return;
     submitLockRef.current = true;
     setSubmitting(true);
-    onUpgrade();
+    try {
+      await Promise.resolve(onUpgrade());
+    } finally {
+      submitLockRef.current = false;
+      setSubmitting(false);
+    }
   };
 
   const isDisabled = submitting || busy;

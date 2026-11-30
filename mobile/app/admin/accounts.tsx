@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -18,6 +17,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
+import { appAlert } from '../../lib/alert';
+import { useRequireRole } from '../../lib/guards';
 import {
   accountIsBanned,
   accountIsSuspended,
@@ -35,7 +36,11 @@ import { Button, Card, Chip, EmptyState, ScreenHeader, StatusPill, Tone } from '
 import { SwipeTabContent } from '../../components/SwipeTabContent';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
 
-type StatusFilter = 'all' | 'active' | 'suspended' | 'banned';
+type StatusFilter = 'all' | 'active' | 'warned' | 'suspended' | 'banned';
+
+function accountHasWarning(account: AdminAccount): boolean {
+  return Boolean(account.recent_actions?.some((a) => a.action === 'warn'));
+}
 
 function actionHint(action: ModerationActionType | null): string {
   switch (action) {
@@ -94,6 +99,7 @@ export default function AdminAccountsScreen() {
   const insets = useSafeAreaInsets();
   const params = useLocalSearchParams<{ userId?: string }>();
   const { session } = useAuth();
+  const { allowed, checking } = useRequireRole('admin');
 
   const [accounts, setAccounts] = useState<AdminAccount[]>([]);
   const [loading, setLoading] = useState(true);
@@ -115,10 +121,20 @@ export default function AdminAccountsScreen() {
   const [modalError, setModalError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (params.userId) setFocusedUserId(String(params.userId));
+    if (params.userId) {
+      setFocusedUserId(String(params.userId));
+      setFilter('all');
+    } else {
+      setFocusedUserId(null);
+    }
   }, [params.userId]);
 
   const load = useCallback(async () => {
+    if (!allowed) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
     setErrorMsg(null);
     try {
       const list = await adminListAccounts();
@@ -129,14 +145,16 @@ export default function AdminAccountsScreen() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [allowed]);
 
   useEffect(() => {
+    if (!allowed) return;
     load();
-  }, [load]);
+  }, [allowed, load]);
 
   const counts = useMemo(() => {
     let active = 0;
+    let warned = 0;
     let suspended = 0;
     let banned = 0;
     for (const a of accounts) {
@@ -144,8 +162,9 @@ export default function AdminAccountsScreen() {
       if (st === 'banned') banned += 1;
       else if (st === 'suspended') suspended += 1;
       else active += 1;
+      if (accountHasWarning(a)) warned += 1;
     }
-    return { all: accounts.length, active, suspended, banned };
+    return { all: accounts.length, active, warned, suspended, banned };
   }, [accounts]);
 
   const visible = useMemo(() => {
@@ -153,7 +172,11 @@ export default function AdminAccountsScreen() {
     return accounts.filter((a) => {
       if (focusedUserId && a.id !== focusedUserId) return false;
       const st = getAccountStatus(a);
-      if (filter !== 'all' && filter !== st) return false;
+      if (filter === 'warned') {
+        if (!accountHasWarning(a)) return false;
+      } else if (filter !== 'all' && filter !== st) {
+        return false;
+      }
       if (!q) return true;
       return `${a.full_name || ''} ${a.email || ''} ${a.role || ''}`.toLowerCase().includes(q);
     });
@@ -172,7 +195,7 @@ export default function AdminAccountsScreen() {
   };
 
   const handleSubmit = async () => {
-    if (!target || !selectedAction) return;
+    if (!target || !selectedAction || submitting) return;
     setModalError(null);
 
     const trimmedWarning = warningMsg.trim();
@@ -191,8 +214,13 @@ export default function AdminAccountsScreen() {
     let hours: number | undefined;
     if (selectedAction === 'suspend_temporary') {
       if (durationHours === 'custom') {
-        const parsed = parseInt(customDays, 10);
-        if (!Number.isFinite(parsed) || parsed < 1 || parsed > 365) {
+        const trimmedDays = customDays.trim();
+        if (!/^\d+$/.test(trimmedDays)) {
+          setModalError('Enter a whole number of days between 1 and 365.');
+          return;
+        }
+        const parsed = parseInt(trimmedDays, 10);
+        if (parsed < 1 || parsed > 365) {
           setModalError('Enter a valid custom duration between 1 and 365 days.');
           return;
         }
@@ -212,7 +240,7 @@ export default function AdminAccountsScreen() {
         customDurationDays,
       });
       setTarget(null);
-      Alert.alert(
+      appAlert(
         'Action recorded',
         res.warning
           ? `${MODERATION_ACTION_LABELS[selectedAction]} saved. ${res.warning}`
@@ -226,6 +254,16 @@ export default function AdminAccountsScreen() {
     }
   };
 
+  if (checking) {
+    return (
+      <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!allowed) return null;
+
   const targetActions = target ? getAvailableModerationActions(target, session?.user?.id) : [];
 
   return (
@@ -234,6 +272,7 @@ export default function AdminAccountsScreen() {
       <ScreenHeader
         title="Accounts moderation"
         subtitle={`${accounts.length} account${accounts.length === 1 ? '' : 's'}`}
+        fallbackHref="/(tabs)/admin"
       />
 
       <ScrollView
@@ -286,6 +325,7 @@ export default function AdminAccountsScreen() {
             [
               ['all', `All (${counts.all})`],
               ['active', `Active (${counts.active})`],
+              ['warned', `Warned (${counts.warned})`],
               ['suspended', `Suspended (${counts.suspended})`],
               ['banned', `Banned (${counts.banned})`],
             ] as [StatusFilter, string][]
@@ -342,6 +382,9 @@ export default function AdminAccountsScreen() {
 
                   <View style={styles.pillRow}>
                     <StatusPill label={badge.label} tone={badge.tone} />
+                    {accountHasWarning(acc) ? (
+                      <StatusPill label="Warned" tone="warn" />
+                    ) : null}
                     {acc.is_premium ? (
                       <StatusPill
                         label={
@@ -351,6 +394,8 @@ export default function AdminAccountsScreen() {
                         }
                         tone="warn"
                       />
+                    ) : acc.subscription_status === 'PAST_DUE' ? (
+                      <StatusPill label="Past Due" tone="warn" />
                     ) : null}
                   </View>
 
@@ -428,12 +473,13 @@ export default function AdminAccountsScreen() {
       <Modal
         visible={Boolean(target)}
         transparent
+        statusBarTranslucent
         animationType="slide"
         onRequestClose={() => { if (!submitting) setTarget(null); }}
       >
         <KeyboardAvoidingView
           style={{ flex: 1, justifyContent: 'flex-end' }}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         >
           <Pressable
             style={styles.backdrop}
@@ -564,7 +610,7 @@ export default function AdminAccountsScreen() {
   );
 }
 
-const ACCOUNT_FILTER_KEYS = ['all', 'active', 'suspended', 'banned'] as const;
+const ACCOUNT_FILTER_KEYS = ['all', 'active', 'warned', 'suspended', 'banned'] as const;
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: COLORS.bg },

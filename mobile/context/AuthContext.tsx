@@ -11,6 +11,7 @@ import { presentLocalPushNotification, unregisterDevicePushToken } from '../lib/
 import {
   completeGoogleRegistration,
   getRestriction,
+  GOOGLE_ROLE_DONE_KEY_PREFIX,
   GOOGLE_ROLE_PENDING_KEY,
   isExpiredSuspension,
   isNewGoogleAccount,
@@ -22,7 +23,7 @@ import {
 WebBrowser.maybeCompleteAuthSession();
 
 const PROFILE_COLUMNS =
-  'account_status, suspended_until, suspension_reason, banned_at, ban_reason, role, full_name, barangay, avatar_url, email';
+  'account_status, suspended_at, suspended_until, suspension_reason, banned_at, ban_reason, role, full_name, barangay, avatar_url, email';
 
 export interface PremiumDetails {
   is_premium?: boolean;
@@ -63,6 +64,7 @@ export interface OAuthCallbackParams {
 interface AuthContextValue {
   session: Session | null;
   profile: AuthUserProfile | null;
+  profileLoaded: boolean;
   loading: boolean;
   onboarded: boolean;
   restriction: Restriction | null;
@@ -137,6 +139,7 @@ function parseOAuthCallbackParams(rawUrl: string): OAuthCallbackParams {
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<AuthUserProfile | null>(null);
+  const [profileLoaded, setProfileLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [onboarded, setOnboarded] = useState(false);
   const [needsRoleChoice, setNeedsRoleChoice] = useState(false);
@@ -146,7 +149,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     email: string | null;
   } | null>(null);
   const enforcingRestrictionRef = useRef(false);
-  const handledOAuthKeysRef = useRef<Set<string>>(new Set());
+  const handledOAuthResultsRef = useRef<Map<string, OAuthResult>>(new Map());
   const pendingFlowIdRef = useRef<string | null>(null);
   const oauthErrorRef = useRef<string | null>(null);
   const inFlightOAuthRef = useRef<Promise<OAuthResult> | null>(null);
@@ -200,6 +203,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       setSession(null);
       setProfile(null);
+      setProfileLoaded(true);
       setNeedsRoleChoice(false);
       enforcingRestrictionRef.current = false;
       return true;
@@ -221,6 +225,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         if (!data) {
           setProfile(null);
+          setProfileLoaded(true);
           return false;
         }
 
@@ -254,9 +259,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           is_premium: isPremium,
           premium_details: premiumDetails,
         });
+        setProfileLoaded(true);
         return false;
       } catch {
         setProfile(null);
+        setProfileLoaded(true);
         return false;
       }
     },
@@ -268,8 +275,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setNeedsRoleChoice(false);
       return;
     }
-    const flag = await AsyncStorage.getItem(GOOGLE_ROLE_PENDING_KEY);
-    setNeedsRoleChoice(flag === sess.user.id);
+    const [pendingFlag, doneFlag] = await Promise.all([
+      AsyncStorage.getItem(GOOGLE_ROLE_PENDING_KEY),
+      AsyncStorage.getItem(`${GOOGLE_ROLE_DONE_KEY_PREFIX}${sess.user.id}`),
+    ]);
+    setNeedsRoleChoice(pendingFlag === sess.user.id && doneFlag !== '1');
   }, []);
 
   useEffect(() => {
@@ -280,19 +290,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (!active) return;
         setOnboarded(flag === '1');
         const sess = sessRes.data.session ?? null;
-        setSession(sess);
-        if (sess?.user?.id) await loadProfile(sess.user.id, sess.user.email);
-        await checkRoleChoice(sess);
+        if (sess?.user?.id) {
+          setProfileLoaded(false);
+          const wasRestricted = await loadProfile(sess.user.id, sess.user.email);
+          if (!active) return;
+          if (!wasRestricted) {
+            setSession(sess);
+            await checkRoleChoice(sess);
+          }
+        } else {
+          setSession(null);
+          setProfile(null);
+          setProfileLoaded(true);
+          setNeedsRoleChoice(false);
+        }
       } finally {
         if (active) setLoading(false);
       }
     })();
 
     const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      setSession(nextSession);
-      if (nextSession?.user?.id) loadProfile(nextSession.user.id, nextSession.user.email);
-      else setProfile(null);
-      checkRoleChoice(nextSession);
+      if (nextSession?.user?.id) {
+        setProfileLoaded(false);
+        void (async () => {
+          const wasRestricted = await loadProfile(nextSession.user.id, nextSession.user.email);
+          if (!active || wasRestricted) return;
+          setSession(nextSession);
+          await checkRoleChoice(nextSession);
+        })();
+      } else {
+        setSession(null);
+        setProfile(null);
+        setProfileLoaded(true);
+        setNeedsRoleChoice(false);
+      }
     });
 
     return () => {
@@ -314,7 +345,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       try {
         const { data } = await supabase
           .from('profiles')
-          .select('account_status, suspended_until, suspension_reason, banned_at, ban_reason, email')
+          .select('account_status, suspended_at, suspended_until, suspension_reason, banned_at, ban_reason, email')
           .eq('id', uid)
           .maybeSingle();
         if (cancelled || !data) return;
@@ -450,9 +481,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { error: null };
       }
 
-      const dedupeKey = code || accessToken!.slice(0, 32);
-      if (handledOAuthKeysRef.current.has(dedupeKey)) {
-        return { error: null, signedIn: true };
+      const dedupeKey = code || accessToken!.slice(-32);
+      const cached = handledOAuthResultsRef.current.get(dedupeKey);
+      if (cached) {
+        return cached;
       }
       if (inFlightOAuthRef.current) {
         return await inFlightOAuthRef.current;
@@ -504,7 +536,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             user = setRes.user ?? nextSession?.user ?? null;
           }
 
-          handledOAuthKeysRef.current.add(dedupeKey);
           pendingFlowIdRef.current = null;
           oauthErrorRef.current = null;
           setOauthError(null);
@@ -515,26 +546,38 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             if (!user) user = nextSession?.user ?? null;
           }
 
-          if (nextSession) {
-            setSession(nextSession);
-          }
-
           if (user?.id) {
+            setProfileLoaded(false);
             const wasRestricted = await loadProfile(user.id, user.email);
             if (wasRestricted) {
-              return { error: 'Account is restricted.', restricted: true };
+              const restrictedRes: OAuthResult = { error: 'Account is restricted.', restricted: true };
+              handledOAuthResultsRef.current.set(dedupeKey, restrictedRes);
+              return restrictedRes;
             }
           }
 
           let isNew = false;
-          if (user && isNewGoogleAccount(user)) {
-            isNew = true;
-            await AsyncStorage.setItem(GOOGLE_ROLE_PENDING_KEY, user.id);
-            setNeedsRoleChoice(true);
+          if (user?.id) {
+            const alreadyDone = await AsyncStorage.getItem(`${GOOGLE_ROLE_DONE_KEY_PREFIX}${user.id}`);
+            if (alreadyDone !== '1' && isNewGoogleAccount(user)) {
+              isNew = true;
+              await AsyncStorage.setItem(GOOGLE_ROLE_PENDING_KEY, user.id);
+              setNeedsRoleChoice(true);
+            }
           }
 
+          if (nextSession) {
+            setSession(nextSession);
+          }
+
+          const finalRes: OAuthResult = {
+            error: null,
+            signedIn: Boolean(nextSession || user),
+            needsRoleChoice: isNew,
+          };
+          handledOAuthResultsRef.current.set(dedupeKey, finalRes);
           console.log('[OAuth] sign-in complete (hasSession=' + Boolean(nextSession) + ', isNew=' + isNew + ')');
-          return { error: null, signedIn: Boolean(nextSession || user), needsRoleChoice: isNew };
+          return finalRes;
         } catch (e: any) {
           const msg = e?.message || 'Google sign-in failed.';
           console.warn('[OAuth] unexpected callback exception:', msg);
@@ -657,8 +700,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             latestIntentUrl.includes('error='))
         ) {
           const parsed = parseOAuthCallbackParams(latestIntentUrl);
-          const key = parsed.code || parsed.accessToken?.slice(0, 32) || null;
-          if ((key && !handledOAuthKeysRef.current.has(key)) || parsed.errorDescription) {
+          const key = parsed.code || parsed.accessToken?.slice(-32) || null;
+          if ((key && !handledOAuthResultsRef.current.has(key)) || parsed.errorDescription) {
             return await handleOAuthCallbackUrl(latestIntentUrl);
           }
         }
@@ -693,9 +736,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (role: 'customer' | 'business_owner') => {
       try {
         await completeGoogleRegistration(role);
+        if (session?.user?.id) {
+          await AsyncStorage.setItem(`${GOOGLE_ROLE_DONE_KEY_PREFIX}${session.user.id}`, '1');
+          await loadProfile(session.user.id);
+        }
         await AsyncStorage.removeItem(GOOGLE_ROLE_PENDING_KEY);
         setNeedsRoleChoice(false);
-        if (session?.user?.id) await loadProfile(session.user.id);
         return { error: null };
       } catch (e: any) {
         return { error: e?.message || 'Could not save your account type.' };
@@ -707,12 +753,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signOut = useCallback(async () => {
     const uid = session?.user?.id;
     if (uid) {
-      unregisterDevicePushToken(uid).catch(() => {});
+      // Await push token removal while auth JWT is still active (bounded to 3s so offline sign-out never hangs)
+      await Promise.race([
+        unregisterDevicePushToken(uid).catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 3000)),
+      ]);
     }
-    await supabase.auth.signOut();
-    await AsyncStorage.removeItem(GOOGLE_ROLE_PENDING_KEY);
+    await supabase.auth.signOut().catch(() => {});
+    await AsyncStorage.removeItem(GOOGLE_ROLE_PENDING_KEY).catch(() => {});
+    handledOAuthResultsRef.current.clear();
     setSession(null);
     setProfile(null);
+    setProfileLoaded(true);
     setNeedsRoleChoice(false);
   }, [session?.user?.id]);
 
@@ -726,6 +778,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     () => ({
       session,
       profile,
+      profileLoaded,
       loading,
       onboarded,
       restriction,
@@ -748,6 +801,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [
       session,
       profile,
+      profileLoaded,
       loading,
       onboarded,
       restriction,

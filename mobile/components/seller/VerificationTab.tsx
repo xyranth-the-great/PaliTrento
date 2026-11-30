@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import {
-  Alert,
+  ActivityIndicator,
   Image,
   Modal,
   Pressable,
@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { appAlert } from '../../lib/alert';
 import { Store } from '../../lib/data';
 import {
   acknowledgeBusinessApproval,
@@ -43,6 +44,8 @@ export function VerificationTab({
 }: VerificationTabProps) {
   const [acking, setAcking] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<{ label: string; url: string } | null>(null);
+  const [imgLoading, setImgLoading] = useState(false);
+  const [imgFailed, setImgFailed] = useState(false);
 
   const isVerified =
     displayStatus?.status === 'VERIFIED' ||
@@ -54,12 +57,13 @@ export function VerificationTab({
     compliance?.approval_notice_acknowledged !== true;
 
   const handleAcknowledge = async () => {
+    if (acking) return;
     setAcking(true);
     try {
       await acknowledgeBusinessApproval(store.id);
       await onAcknowledged();
     } catch (e: any) {
-      Alert.alert('Could not acknowledge', e?.message || 'Please try again.');
+      appAlert('Could not acknowledge', e?.message || 'Please try again.');
     } finally {
       setAcking(false);
     }
@@ -144,12 +148,12 @@ export function VerificationTab({
 
           let pillLabel = 'Required';
           let pillTone: Tone = 'bad';
-          if (pStatus === 'APPROVED' || (url && store.approval_status === 'APPROVED')) {
-            pillLabel = 'Verified';
-            pillTone = 'ok';
-          } else if (pStatus === 'REJECTED') {
+          if (pStatus === 'REJECTED') {
             pillLabel = 'Needs re-upload';
             pillTone = 'bad';
+          } else if (pStatus === 'APPROVED' || (url && !pStatus && store.approval_status === 'APPROVED')) {
+            pillLabel = 'Verified';
+            pillTone = 'ok';
           } else if (url) {
             pillLabel = 'Submitted';
             pillTone = 'info';
@@ -169,7 +173,11 @@ export function VerificationTab({
                     icon="eye-outline"
                     variant="soft"
                     small
-                    onPress={() => setPreviewDoc({ label: permit.label, url })}
+                    onPress={() => {
+                      setImgFailed(false);
+                      setImgLoading(true);
+                      setPreviewDoc({ label: permit.label, url });
+                    }}
                     style={{ flex: 1 }}
                   />
                 ) : (
@@ -192,6 +200,7 @@ export function VerificationTab({
       <Modal
         visible={Boolean(previewDoc)}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setPreviewDoc(null)}
       >
@@ -207,11 +216,30 @@ export function VerificationTab({
                   <Ionicons name="close" size={18} color={COLORS.ink} />
                 </Pressable>
               </View>
-              <Image
-                source={{ uri: previewDoc.url }}
-                style={styles.previewImg}
-                resizeMode="contain"
-              />
+              <View style={styles.previewStage}>
+                {imgFailed ? (
+                  <View style={styles.previewCenter}>
+                    <Ionicons name="image-outline" size={32} color={COLORS.muted} />
+                    <Text style={styles.meta}>Could not load permit image.</Text>
+                  </View>
+                ) : (
+                  <Image
+                    source={{ uri: previewDoc.url }}
+                    style={styles.previewImg}
+                    resizeMode="contain"
+                    onLoadEnd={() => setImgLoading(false)}
+                    onError={() => {
+                      setImgLoading(false);
+                      setImgFailed(true);
+                    }}
+                  />
+                )}
+                {imgLoading && !imgFailed ? (
+                  <View style={styles.previewOverlay}>
+                    <ActivityIndicator size="large" color={COLORS.primary} />
+                  </View>
+                ) : null}
+              </View>
             </View>
           )}
         </View>
@@ -293,10 +321,31 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  previewImg: {
+  previewStage: {
     width: '100%',
     height: 380,
     borderRadius: RADIUS.md,
     backgroundColor: COLORS.bg,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  previewImg: {
+    width: '100%',
+    height: '100%',
+  },
+  previewCenter: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  previewOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

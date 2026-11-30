@@ -1,7 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AccessibilityInfo,
-  AppState,
   NativeScrollEvent,
   NativeSyntheticEvent,
   Pressable,
@@ -14,6 +12,7 @@ import {
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import { COLORS, RADIUS } from '../../lib/theme';
+import { useMotionPolicy } from '../../lib/motionPolicy';
 import { IS_LOW_END_ANDROID } from '../../lib/perf';
 import { GOLD_CHROME } from './showcaseConfig';
 
@@ -53,8 +52,7 @@ export function FeaturedMarqueeCarousel<T>({
 }: FeaturedMarqueeCarouselProps<T>) {
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const [userPaused, setUserPaused] = useState(false);
-  const [reduceMotion, setReduceMotion] = useState(false);
-  const [appActive, setAppActive] = useState(AppState.currentState === 'active');
+  const { reduceMotion, appActive } = useMotionPolicy();
 
   const offsetRef = useRef(0);
   const draggingRef = useRef(false);
@@ -64,34 +62,14 @@ export function FeaturedMarqueeCarousel<T>({
   const lastDrawTsRef = useRef<number>(0);
   const initializedRef = useRef(false);
 
-  useEffect(() => {
-    let mounted = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((enabled) => {
-        if (mounted) setReduceMotion(Boolean(enabled));
-      })
-      .catch(() => {});
-    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', (enabled) => {
-      if (mounted) setReduceMotion(Boolean(enabled));
-    });
-    const appSub = AppState.addEventListener('change', (s) => {
-      if (mounted) setAppActive(s === 'active');
-    });
-    return () => {
-      mounted = false;
-      sub.remove();
-      appSub.remove();
-    };
-  }, []);
-
   const stride = itemWidth + gap;
   const setWidth = data.length * stride;
   const marqueeEnabled = data.length >= 2 && !reduceMotion;
 
-  // Use fewer cloned cards on low-end Android devices to save RAM and GPU memory
+  // Always keep at least 3 copies so middle-copy wrap math stays seamless on all devices
   const copyCount = useMemo(() => {
     if (!marqueeEnabled || setWidth <= 0) return 1;
-    if (IS_LOW_END_ANDROID) return 2;
+    if (IS_LOW_END_ANDROID) return 3;
     return Math.max(3, Math.ceil(960 / setWidth) + 2);
   }, [marqueeEnabled, setWidth]);
 
@@ -222,9 +200,13 @@ export function FeaturedMarqueeCarousel<T>({
         decelerationRate="fast"
         onScroll={handleScroll}
         onScrollBeginDrag={pauseForInteraction}
-        onScrollEndDrag={(e) =>
-          scheduleResumeAfterInteraction(e.nativeEvent.contentOffset.x)
-        }
+        onScrollEndDrag={(e) => {
+          const vx = Math.abs(e.nativeEvent.velocity?.x ?? 0);
+          // Let momentum fling finish naturally before re-anchoring to middle copy
+          if (vx <= 0.05) {
+            scheduleResumeAfterInteraction(e.nativeEvent.contentOffset.x);
+          }
+        }}
         onMomentumScrollEnd={(e) =>
           scheduleResumeAfterInteraction(e.nativeEvent.contentOffset.x)
         }

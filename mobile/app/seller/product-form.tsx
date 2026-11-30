@@ -1,7 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Image,
   KeyboardAvoidingView,
   Platform,
@@ -17,14 +16,28 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
+import { appAlert } from '../../lib/alert';
+import { useRequireRole } from '../../lib/guards';
 import { PRODUCT_CATEGORIES, PRODUCT_CATEGORY_LABELS, UNITS } from '../../lib/constants';
 import { getProductImages, Product, Store } from '../../lib/data';
-import { createProduct, getMyStore, getStoreProducts, updateProduct } from '../../lib/seller';
-import { Button, Card, ChipGroup, Field, ScreenHeader, SectionLabel } from '../../components/ui';
+import {
+  canManageProducts,
+  createProduct,
+  FREE_LISTING_QUOTA,
+  freeListingsUsed,
+  getMyStore,
+  getProductByIdForStore,
+  getStoreProducts,
+  getSubscriptionData,
+  isPremiumActive,
+  updateProduct,
+} from '../../lib/seller';
+import { Button, Card, ChipGroup, EmptyState, Field, ScreenHeader, SectionLabel } from '../../components/ui';
 import { DemoPaymentConfig, DemoPaymentModal } from '../../components/DemoPaymentModal';
 import { COLORS, FONTS, RADIUS } from '../../lib/theme';
 
 const OTHER = '__OTHER__';
+const MAX_PRICE = 99_999_999.99;
 
 type Photo = { uri: string; existing: boolean };
 
@@ -32,15 +45,20 @@ export default function ProductFormScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { session, profile } = useAuth();
+  const { allowed, checking } = useRequireRole('business_owner');
   const params = useLocalSearchParams<{ id?: string; paid?: string }>();
   const editingId = params.id ? String(params.id) : null;
-  const isPaidListing = params.paid === '1';
+  const requestedPaid = params.paid === '1';
   const isAdmin = profile?.role === 'admin';
 
   const [store, setStore] = useState<(Store & Record<string, any>) | null>(null);
   const [product, setProduct] = useState<Product | null>(null);
+  const [missingEditProduct, setMissingEditProduct] = useState(false);
+  const [sub, setSub] = useState<any>(null);
+  const [existingProductCount, setExistingProductCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   const [name, setName] = useState('');
   const [category, setCategory] = useState('');
@@ -55,112 +73,178 @@ export default function ProductFormScreen() {
   const [paymentConfig, setPaymentConfig] = useState<DemoPaymentConfig | null>(null);
 
   useEffect(() => {
+    let active = true;
     (async () => {
-      if (!session?.user?.id) return;
-      const s = await getMyStore(session.user.id);
-      setStore(s);
-      if (s && editingId) {
-        const list = await getStoreProducts(s.id);
-        const p = list.find((x) => x.id === editingId) || null;
-        setProduct(p);
-        if (p) {
-          setName(p.name);
-          if ((PRODUCT_CATEGORIES as readonly string[]).includes(p.category)) setCategory(p.category);
-          else {
-            setCategory(OTHER);
-            setCategoryOther(p.category);
-          }
-          if (UNITS[p.unit]) setUnit(p.unit);
-          else {
-            setUnit(OTHER);
-            setUnitOther(p.unit);
-          }
-          setPrice(String(p.current_price ?? ''));
-          setCap(p.lgu_srp_ceiling != null ? String(p.lgu_srp_ceiling) : '');
-          setInStock(p.in_stock !== false);
-          setQuantity(p.quantity != null ? String(p.quantity) : '');
-          setPhotos(getProductImages(p).map((uri) => ({ uri, existing: true })));
-        }
+      if (!allowed || !session?.user?.id) {
+        if (active) setLoading(false);
+        return;
       }
-      setLoading(false);
+      try {
+        const s = await getMyStore(session.user.id);
+        if (!active) return;
+        setStore(s);
+        if (s && editingId) {
+          const p = await getProductByIdForStore(s.id, editingId);
+          if (!active) return;
+          if (!p) {
+            setMissingEditProduct(true);
+            setProduct(null);
+          } else {
+            setMissingEditProduct(false);
+            setProduct(p);
+            setName(p.name);
+            if ((PRODUCT_CATEGORIES as readonly string[]).includes(p.category)) {
+              setCategory(p.category);
+            } else {
+              setCategory(OTHER);
+              setCategoryOther(p.category);
+            }
+            if (UNITS[p.unit]) {
+              setUnit(p.unit);
+            } else {
+              setUnit(OTHER);
+              setUnitOther(p.unit);
+            }
+            setPrice(String(p.current_price ?? ''));
+            setCap(p.lgu_srp_ceiling != null ? String(p.lgu_srp_ceiling) : '');
+            setInStock(p.in_stock !== false);
+            setQuantity(p.quantity != null ? String(p.quantity) : '');
+            setPhotos(getProductImages(p).map((uri) => ({ uri, existing: true })));
+          }
+        } else if (s) {
+          const [prods, sd] = await Promise.all([
+            getStoreProducts(s.id),
+            getSubscriptionData(session.user.id),
+          ]);
+          if (!active) return;
+          setExistingProductCount(prods.length);
+          setSub(sd);
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
     })();
-  }, [editingId, session?.user?.id]);
+    return () => {
+      active = false;
+    };
+  }, [allowed, editingId, session?.user?.id]);
+
+  const manageable = canManageProducts(store);
+  const premium = isPremiumActive(sub);
+  const used = freeListingsUsed(sub, existingProductCount);
+  const isPaidListing = !product && !premium && (requestedPaid || used >= FREE_LISTING_QUOTA);
+
+  const goBackSafe = () => {
+    if (router.canGoBack()) router.back();
+    else router.replace('/(tabs)/store');
+  };
 
   const pickPhotos = async () => {
     const remaining = 3 - photos.length;
     if (remaining <= 0) {
-      Alert.alert('Maximum reached', 'You can add up to 3 photos per product.');
+      appAlert('Maximum reached', 'You can add up to 3 photos per product.');
       return;
     }
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) {
-      Alert.alert('Permission needed', 'Allow photo access to add product pictures.');
-      return;
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        appAlert('Permission needed', 'Allow photo access to add product pictures.');
+        return;
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsMultipleSelection: true,
+        selectionLimit: remaining,
+        quality: 0.9,
+      });
+      if (res.canceled || !res.assets?.length) return;
+      setPhotos((prev) =>
+        [...prev, ...res.assets.map((a) => ({ uri: a.uri, existing: false }))].slice(0, 3)
+      );
+    } catch (e: any) {
+      appAlert('Could not pick photo', e?.message || 'Please try again.');
     }
-    const res = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images'],
-      allowsMultipleSelection: true,
-      selectionLimit: remaining,
-      quality: 0.9,
-    });
-    if (res.canceled) return;
-    setPhotos((prev) => [...prev, ...res.assets.map((a) => ({ uri: a.uri, existing: false }))].slice(0, 3));
   };
 
   const takePhoto = async () => {
     if (photos.length >= 3) return;
-    const perm = await ImagePicker.requestCameraPermissionsAsync();
-    if (!perm.granted) {
-      Alert.alert('Permission needed', 'Allow camera access to take product pictures.');
-      return;
+    try {
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!perm.granted) {
+        appAlert('Permission needed', 'Allow camera access to take product pictures.');
+        return;
+      }
+      const res = await ImagePicker.launchCameraAsync({ quality: 0.9 });
+      if (res.canceled || !res.assets?.[0]) return;
+      setPhotos((prev) => [...prev, { uri: res.assets[0].uri, existing: false }].slice(0, 3));
+    } catch (e: any) {
+      appAlert('Camera unavailable', e?.message || 'Could not take a photo right now.');
     }
-    const res = await ImagePicker.launchCameraAsync({ quality: 0.9 });
-    if (res.canceled) return;
-    setPhotos((prev) => [...prev, { uri: res.assets[0].uri, existing: false }].slice(0, 3));
   };
 
   const handleSave = async () => {
-    if (!store || !session?.user?.id) return;
+    if (!store || !session?.user?.id || !manageable || savingRef.current) return;
     const finalCategory = category === OTHER ? categoryOther.trim() : category;
     const finalUnit = unit === OTHER ? unitOther.trim() : unit;
-    const priceNum = parseFloat(price);
+    const priceNum = Number(price.trim());
 
-    if (!name.trim() || !finalCategory || !finalUnit || Number.isNaN(priceNum)) {
-      Alert.alert('Missing details', 'Please fill in name, category, unit, and price.');
+    if (!name.trim() || !finalCategory || !finalUnit || !price.trim() || !Number.isFinite(priceNum)) {
+      appAlert('Missing details', 'Please fill in name, category, unit, and price.');
       return;
+    }
+    if (priceNum <= 0 || priceNum > MAX_PRICE) {
+      appAlert('Invalid price', 'Enter a price greater than ₱0.00.');
+      return;
+    }
+    const qtyTrim = quantity.trim();
+    let parsedQty: number | null = null;
+    if (qtyTrim) {
+      if (!/^\d+$/.test(qtyTrim)) {
+        appAlert('Invalid quantity', 'Enter a whole number (0 or greater), or leave quantity blank.');
+        return;
+      }
+      parsedQty = parseInt(qtyTrim, 10);
+    }
+    if (isAdmin && cap.trim()) {
+      const capNum = Number(cap.trim());
+      if (!Number.isFinite(capNum) || capNum <= 0 || capNum > MAX_PRICE) {
+        appAlert('Invalid price cap', 'Enter a valid positive LGU price cap or leave it empty.');
+        return;
+      }
     }
     if (photos.length === 0) {
-      Alert.alert('Add a photo', 'Please add at least one product picture.');
+      appAlert('Add a photo', 'Please add at least one product picture.');
       return;
     }
 
+    const effectiveInStock = parsedQty === 0 ? false : inStock;
     const input = {
       name: name.trim(),
       category: finalCategory,
       unit: finalUnit,
       current_price: priceNum,
-      in_stock: inStock,
-      quantity: quantity.trim() ? parseInt(quantity, 10) : null,
-      ...(isAdmin ? { lgu_srp_ceiling: cap.trim() ? parseFloat(cap) : null } : {}),
+      in_stock: effectiveInStock,
+      quantity: parsedQty,
+      ...(isAdmin ? { lgu_srp_ceiling: cap.trim() ? Number(cap.trim()) : null } : {}),
     };
 
     const newUris = photos.filter((p) => !p.existing).map((p) => p.uri);
 
-    // Extra listing beyond 15 free requires ₱1 demo QR payment (mirrors dashboard.js)
     if (!product && isPaidListing) {
       setPaymentConfig({
         amount: 1,
         title: 'Additional product listing',
-        description: `You've used all 15 free listings. Add “${input.name}” for ₱1, or upgrade to Premium for unlimited listings.`,
+        description: `You've used all ${FREE_LISTING_QUOTA} free listings. Add “${input.name}” for ₱1, or upgrade to Premium for unlimited listings.`,
         successMessage: 'Your product has been added successfully.',
         onPay: async () => {
           await createProduct(session.user.id, store.id, input, newUris, true);
         },
-        onDone: () => router.back(),
+        onDone: goBackSafe,
       });
       return;
     }
 
+    savingRef.current = true;
     setSaving(true);
     try {
       if (product) {
@@ -169,18 +253,59 @@ export default function ProductFormScreen() {
       } else {
         await createProduct(session.user.id, store.id, input, newUris, false);
       }
-      router.back();
+      goBackSafe();
     } catch (e: any) {
-      Alert.alert('Could not save', e?.message || 'Please try again.');
+      appAlert('Could not save', e?.message || 'Please try again.');
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
-  if (loading) {
+  if (checking || loading) {
     return (
       <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
         <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!allowed) return null;
+
+  if (!store || !manageable) {
+    return (
+      <View style={styles.screen}>
+        <StatusBar style="dark" />
+        <ScreenHeader title="Product" fallbackHref="/(tabs)/store" />
+        <View style={{ padding: 16 }}>
+          <EmptyState
+            icon="lock-closed-outline"
+            title={!store ? 'Set up your store first' : 'Approval required'}
+            text={
+              !store
+                ? 'Complete your store profile before adding products.'
+                : 'You can add or edit products after Admin approves your store.'
+            }
+            action={<Button title="Go back" onPress={goBackSafe} small />}
+          />
+        </View>
+      </View>
+    );
+  }
+
+  if (editingId && missingEditProduct) {
+    return (
+      <View style={styles.screen}>
+        <StatusBar style="dark" />
+        <ScreenHeader title="Edit product" fallbackHref="/(tabs)/store" />
+        <View style={{ padding: 16 }}>
+          <EmptyState
+            icon="alert-circle-outline"
+            title="Product not found"
+            text="This product may have been deleted or belongs to a different store."
+            action={<Button title="Back to store" onPress={goBackSafe} small />}
+          />
+        </View>
       </View>
     );
   }
@@ -190,9 +315,13 @@ export default function ProductFormScreen() {
       <StatusBar style="dark" />
       <ScreenHeader
         title={product ? 'Edit product' : 'Add product'}
-        subtitle={isPaidListing && !product ? 'Paid listing • ₱1 demo payment' : store?.business_name}
+        subtitle={isPaidListing && !product ? 'Paid listing • ₱1 demo payment' : store.business_name}
+        fallbackHref="/(tabs)/store"
       />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
         <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 120 }} keyboardShouldPersistTaps="handled">
           <SectionLabel>Photos (up to 3)</SectionLabel>
           <Card>
@@ -205,7 +334,11 @@ export default function ProductFormScreen() {
                       <Text style={styles.coverTagText}>Cover</Text>
                     </View>
                   ) : null}
-                  <Pressable onPress={() => setPhotos((prev) => prev.filter((_, idx) => idx !== i))} style={styles.removeBtn} hitSlop={6}>
+                  <Pressable
+                    onPress={() => setPhotos((prev) => prev.filter((_, idx) => idx !== i))}
+                    style={styles.removeBtn}
+                    hitSlop={6}
+                  >
                     <Ionicons name="close" size={14} color={COLORS.white} />
                   </Pressable>
                 </View>
@@ -273,7 +406,16 @@ export default function ProductFormScreen() {
               ]}
             />
             <View style={{ marginTop: 12 }}>
-              <Field label="Quantity available" value={quantity} onChangeText={setQuantity} keyboardType="number-pad" hint="Optional. Leave empty if you don't track quantity." />
+              <Field
+                label="Quantity available"
+                value={quantity}
+                onChangeText={(v) => {
+                  setQuantity(v);
+                  if (v.trim() === '0') setInStock(false);
+                }}
+                keyboardType="number-pad"
+                hint="Optional. Leave empty if you don't track quantity. Setting 0 marks item out of stock."
+              />
             </View>
           </Card>
         </ScrollView>

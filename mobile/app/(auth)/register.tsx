@@ -1,10 +1,10 @@
-import React, { useState } from 'react';
-import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useRef, useState } from 'react';
+import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { BARANGAYS } from '../../lib/constants';
-import { PASSWORD_RULES, passwordStrength, sendEmailCode } from '../../lib/account';
+import { isValidEmail, PASSWORD_RULES, passwordStrength, sendEmailCode } from '../../lib/account';
 import { setPendingRegistration } from '../../lib/pendingRegistration';
 import { Button, Card, ChipGroup, Field, ScreenHeader, SectionLabel } from '../../components/ui';
 import { COLORS, FONTS, RADIUS } from '../../lib/theme';
@@ -14,12 +14,15 @@ type Role = 'customer' | 'business_owner';
 export default function RegisterScreen() {
   const router = useRouter();
   const params = useLocalSearchParams<{ role?: string }>();
+  const scrollRef = useRef<React.ElementRef<typeof ScrollView>>(null);
 
   const [role, setRole] = useState<Role>(params.role === 'business_owner' ? 'business_owner' : 'customer');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
   const [barangay, setBarangay] = useState<string>('Poblacion');
   const [acceptTerms, setAcceptTerms] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -28,29 +31,49 @@ export default function RegisterScreen() {
   const strength = passwordStrength(password);
   const meterColor = strength.passed <= 2 ? COLORS.bad : strength.passed <= 4 ? COLORS.warn : COLORS.ok;
 
+  const fail = (msg: string) => {
+    setErrorMsg(msg);
+    scrollRef.current?.scrollTo({ y: 0, animated: true });
+  };
+
   const handleRegister = async () => {
+    if (busy) return;
     setErrorMsg(null);
-    if (!fullName.trim() || !email.trim() || !password) return setErrorMsg('Please fill out all required fields.');
-    if (!strength.valid) return setErrorMsg('Your password does not meet all the requirements.');
-    if (password !== confirm) return setErrorMsg('Passwords do not match.');
-    if (!acceptTerms) return setErrorMsg('Please agree to the Terms and Agreement.');
+    if (!fullName.trim() || !email.trim() || !password) return fail('Please fill out all required fields.');
+    if (!isValidEmail(email)) return fail('Please enter a valid email address.');
+    if (!strength.valid) return fail('Your password does not meet all the requirements.');
+    if (password !== confirm) return fail('Passwords do not match.');
+    if (!acceptTerms) return fail('Please agree to the Terms and Agreement.');
 
     const cleanEmail = email.trim().toLowerCase();
     setBusy(true);
-    // Same as the website: send a 6-digit code first; the account is created after it is verified.
-    setPendingRegistration({ email: cleanEmail, password, fullName, barangay, role });
-    const { error } = await sendEmailCode(cleanEmail);
-    setBusy(false);
-    if (error) return setErrorMsg(error);
-    router.push({ pathname: '/(auth)/verify', params: { email: cleanEmail } });
+    try {
+      // Same as the website: send a 6-digit code first; the account is created after it is verified.
+      setPendingRegistration({ email: cleanEmail, password, fullName: fullName.trim(), barangay, role });
+      const { error } = await sendEmailCode(cleanEmail);
+      if (error) return fail(error);
+      router.push({ pathname: '/(auth)/verify', params: { email: cleanEmail } });
+    } catch (e: any) {
+      fail(e?.message || 'Could not send verification code. Please try again.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
     <View style={styles.screen}>
       <StatusBar style="dark" />
-      <ScreenHeader title="Create account" subtitle="Join PaliTrento in a minute" />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }} keyboardShouldPersistTaps="handled">
+      <ScreenHeader
+        title="Create account"
+        subtitle="Join PaliTrento in a minute"
+        fallbackHref="/(auth)/login"
+      />
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+        <ScrollView
+          ref={scrollRef}
+          contentContainerStyle={{ padding: 16, paddingBottom: 40 }}
+          keyboardShouldPersistTaps="handled"
+        >
           {errorMsg ? (
             <View style={styles.errorBox}>
               <Ionicons name="alert-circle" size={16} color={COLORS.bad} />
@@ -81,7 +104,23 @@ export default function RegisterScreen() {
 
           <SectionLabel>Security</SectionLabel>
           <Card>
-            <Field label="Password" required value={password} onChangeText={setPassword} secureTextEntry placeholder="Create a strong password" />
+            <Text style={styles.label}>
+              Password<Text style={{ color: COLORS.bad }}> *</Text>
+            </Text>
+            <View style={styles.passwordWrap}>
+              <TextInput
+                style={styles.passwordInput}
+                value={password}
+                onChangeText={setPassword}
+                secureTextEntry={!showPassword}
+                placeholder="Create a strong password"
+                placeholderTextColor={COLORS.muted}
+                autoCapitalize="none"
+              />
+              <Pressable onPress={() => setShowPassword((v) => !v)} style={styles.eyeBtn} hitSlop={8}>
+                <Ionicons name={showPassword ? 'eye-off-outline' : 'eye-outline'} size={18} color={COLORS.muted} />
+              </Pressable>
+            </View>
             {password ? (
               <View style={styles.meterWrap}>
                 <View style={styles.meterTrack}>
@@ -101,18 +140,44 @@ export default function RegisterScreen() {
                 );
               })}
             </View>
-            <Field label="Confirm password" required value={confirm} onChangeText={setConfirm} secureTextEntry placeholder="Re-enter password" />
+
+            <Text style={styles.label}>
+              Confirm password<Text style={{ color: COLORS.bad }}> *</Text>
+            </Text>
+            <View style={[styles.passwordWrap, { marginBottom: 4 }]}>
+              <TextInput
+                style={styles.passwordInput}
+                value={confirm}
+                onChangeText={setConfirm}
+                secureTextEntry={!showConfirm}
+                placeholder="Re-enter password"
+                placeholderTextColor={COLORS.muted}
+                autoCapitalize="none"
+              />
+              <Pressable onPress={() => setShowConfirm((v) => !v)} style={styles.eyeBtn} hitSlop={8}>
+                <Ionicons name={showConfirm ? 'eye-off-outline' : 'eye-outline'} size={18} color={COLORS.muted} />
+              </Pressable>
+            </View>
           </Card>
 
-          <Pressable onPress={() => setAcceptTerms((v) => !v)} style={styles.termsRow}>
-            <Ionicons name={acceptTerms ? 'checkbox' : 'square-outline'} size={22} color={acceptTerms ? COLORS.primary : COLORS.muted} />
-            <Text style={styles.termsText}>
-              I agree to the{' '}
-              <Text style={styles.link} onPress={() => router.push('/terms')}>
-                Terms and Agreement
-              </Text>
-            </Text>
-          </Pressable>
+          <View style={styles.termsRow}>
+            <Pressable
+              onPress={() => setAcceptTerms((v) => !v)}
+              hitSlop={8}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: acceptTerms }}
+            >
+              <Ionicons name={acceptTerms ? 'checkbox' : 'square-outline'} size={22} color={acceptTerms ? COLORS.primary : COLORS.muted} />
+            </Pressable>
+            <View style={styles.termsTextWrap}>
+              <Pressable onPress={() => setAcceptTerms((v) => !v)}>
+                <Text style={styles.termsText}>I agree to the </Text>
+              </Pressable>
+              <Pressable onPress={() => router.push('/terms')}>
+                <Text style={[styles.termsText, styles.link]}>Terms and Agreement</Text>
+              </Pressable>
+            </View>
+          </View>
 
           <Button title="Send verification code" icon="mail-outline" loading={busy} onPress={handleRegister} style={{ marginTop: 6 }} />
           <Text style={styles.footNote}>We'll email you a 6-digit code to confirm your address.</Text>
@@ -124,14 +189,34 @@ export default function RegisterScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: COLORS.bg },
-  errorBox: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: COLORS.badBg, borderRadius: RADIUS.sm, padding: 11 },
+  errorBox: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: COLORS.badBg, borderRadius: RADIUS.sm, padding: 11, marginBottom: 6 },
   errorText: { flex: 1, fontSize: 12.5, fontFamily: FONTS.semibold, color: COLORS.bad },
   roleRow: { flexDirection: 'row', gap: 10 },
   roleCard: { flex: 1, height: 56, borderRadius: RADIUS.md, borderWidth: 1.5, borderColor: COLORS.line, backgroundColor: COLORS.card, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7 },
   roleCardActive: { borderColor: COLORS.primary, backgroundColor: COLORS.primarySoft },
   roleText: { fontSize: 13.5, fontFamily: FONTS.bold, color: COLORS.muted },
   roleTextActive: { color: COLORS.primary },
-  label: { fontSize: 12, fontFamily: FONTS.bold, color: COLORS.ink, marginBottom: 8 },
+  label: { fontSize: 12, fontFamily: FONTS.bold, color: COLORS.ink, marginBottom: 6 },
+  passwordWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 46,
+    borderRadius: RADIUS.sm,
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    marginBottom: 12,
+    overflow: 'hidden',
+  },
+  passwordInput: {
+    flex: 1,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    fontSize: 14,
+    fontFamily: FONTS.medium,
+    color: COLORS.ink,
+  },
+  eyeBtn: { paddingHorizontal: 12, height: 46, justifyContent: 'center' },
   meterWrap: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: -4, marginBottom: 8 },
   meterTrack: { flex: 1, height: 6, borderRadius: 3, backgroundColor: COLORS.mutedBg, overflow: 'hidden' },
   meterFill: { height: '100%', borderRadius: 3 },
@@ -140,7 +225,8 @@ const styles = StyleSheet.create({
   rule: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   ruleText: { fontSize: 11.5, fontFamily: FONTS.medium, color: COLORS.muted },
   termsRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 16, marginBottom: 12, paddingHorizontal: 2 },
-  termsText: { flex: 1, fontSize: 13, fontFamily: FONTS.medium, color: COLORS.ink },
+  termsTextWrap: { flex: 1, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' },
+  termsText: { fontSize: 13, fontFamily: FONTS.medium, color: COLORS.ink },
   link: { fontFamily: FONTS.bold, color: COLORS.primary },
   footNote: { fontSize: 11.5, fontFamily: FONTS.medium, color: COLORS.muted, textAlign: 'center', marginTop: 10 },
 });

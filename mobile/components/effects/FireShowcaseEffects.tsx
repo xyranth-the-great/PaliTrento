@@ -10,6 +10,7 @@ import {
   ViewStyle,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
+import { useMotionAllowed } from '../../lib/motionPolicy';
 import { RADIUS } from '../../lib/theme';
 import { SHOWCASE_EMBERS } from './showcaseConfig';
 
@@ -36,6 +37,7 @@ export function FireShowcaseFrame({
   style,
   innerStyle,
 }: FireShowcaseFrameProps) {
+  const motionAllowed = useMotionAllowed();
   const spinA = useRef(new Animated.Value(0)).current;
   const spinB = useRef(new Animated.Value(0)).current;
   const flicker = useRef(new Animated.Value(0)).current;
@@ -43,9 +45,19 @@ export function FireShowcaseFrame({
   const sweep = useRef(new Animated.Value(0)).current;
   const tiltX = useRef(new Animated.Value(0)).current;
   const tiltY = useRef(new Animated.Value(0)).current;
+  const clipRef = useRef<React.ComponentRef<typeof View>>(null);
+  const originRef = useRef<{ x: number; y: number } | null>(null);
   const [box, setBox] = useState({ w: variant === 'detail' ? 340 : 180, h: variant === 'detail' ? 320 : 250 });
 
   useEffect(() => {
+    if (!motionAllowed) {
+      spinA.setValue(0);
+      spinB.setValue(0);
+      flicker.setValue(0.35);
+      holo.setValue(0);
+      sweep.setValue(0);
+      return;
+    }
     const aLoop = Animated.loop(
       Animated.timing(spinA, {
         toValue: 1,
@@ -130,7 +142,7 @@ export function FireShowcaseFrame({
       holoLoop?.stop();
       sweepLoop?.stop();
     };
-  }, [flicker, holo, spinA, spinB, sweep, variant]);
+  }, [flicker, holo, motionAllowed, spinA, spinB, sweep, variant]);
 
   const onLayout = (e: LayoutChangeEvent) => {
     const { width, height } = e.nativeEvent.layout;
@@ -145,13 +157,32 @@ export function FireShowcaseFrame({
     }
   };
 
-  // Passive touch-tracked 3D tilt (never steals scrolling from ScrollView)
-  const updateTilt = (e: GestureResponderEvent) => {
-    if (variant !== 'detail' || box.w <= 0 || box.h <= 0) return;
-    const nx = Math.max(-1, Math.min(1, (e.nativeEvent.locationX / box.w) * 2 - 1));
-    const ny = Math.max(-1, Math.min(1, (e.nativeEvent.locationY / box.h) * 2 - 1));
+  // Passive touch-tracked 3D tilt using window-relative coordinates so child taps don't jitter
+  const applyTiltFromPage = (pageX: number, pageY: number) => {
+    const origin = originRef.current;
+    if (!origin || box.w <= 0 || box.h <= 0) return;
+    const relX = pageX - origin.x;
+    const relY = pageY - origin.y;
+    const nx = Math.max(-1, Math.min(1, (relX / box.w) * 2 - 1));
+    const ny = Math.max(-1, Math.min(1, (relY / box.h) * 2 - 1));
     tiltY.setValue(nx * 10);
     tiltX.setValue(-ny * 8);
+  };
+
+  const handleTouchStart = (e: GestureResponderEvent) => {
+    if (variant !== 'detail' || !motionAllowed || box.w <= 0 || box.h <= 0) return;
+    const { pageX, pageY } = e.nativeEvent;
+    if (clipRef.current && typeof clipRef.current.measureInWindow === 'function') {
+      clipRef.current.measureInWindow((x, y) => {
+        originRef.current = { x, y };
+        applyTiltFromPage(pageX, pageY);
+      });
+    }
+  };
+
+  const updateTilt = (e: GestureResponderEvent) => {
+    if (variant !== 'detail' || !motionAllowed || box.w <= 0 || box.h <= 0) return;
+    applyTiltFromPage(e.nativeEvent.pageX, e.nativeEvent.pageY);
   };
 
   const resetTilt = () => {
@@ -179,7 +210,7 @@ export function FireShowcaseFrame({
 
   return (
     <Animated.View
-      onTouchStart={updateTilt}
+      onTouchStart={handleTouchStart}
       onTouchMove={updateTilt}
       onTouchEnd={resetTilt}
       onTouchCancel={resetTilt}
@@ -209,6 +240,7 @@ export function FireShowcaseFrame({
 
       {/* Clipped dual counter-rotating fire border */}
       <View
+        ref={clipRef}
         onLayout={onLayout}
         style={[
           styles.ringClip,
@@ -315,19 +347,21 @@ export function FireShowcaseFrame({
       </View>
 
       {/* Rising Glowing Embers Overlay */}
-      <View pointerEvents="none" style={styles.embersOverlay}>
-        {embers.map(([leftPct, size, delay, duration, driftX], idx) => (
-          <FireEmber
-            key={idx}
-            leftPct={leftPct}
-            size={variant === 'detail' ? size + 1 : size}
-            delay={delay}
-            duration={duration}
-            driftX={driftX}
-            riseDistance={riseDistance}
-          />
-        ))}
-      </View>
+      {motionAllowed && (
+        <View pointerEvents="none" style={styles.embersOverlay}>
+          {embers.map(([leftPct, size, delay, duration, driftX], idx) => (
+            <FireEmber
+              key={idx}
+              leftPct={leftPct}
+              size={variant === 'detail' ? size + 1 : size}
+              delay={delay}
+              duration={duration}
+              driftX={driftX}
+              riseDistance={riseDistance}
+            />
+          ))}
+        </View>
+      )}
     </Animated.View>
   );
 }
@@ -432,10 +466,15 @@ export function FirePriceUnderline({
   height?: number;
   style?: StyleProp<ViewStyle>;
 }) {
+  const motionAllowed = useMotionAllowed();
   const slide = useRef(new Animated.Value(0)).current;
   const [measuredW, setMeasuredW] = useState(width ?? 110);
 
   useEffect(() => {
+    if (!motionAllowed) {
+      slide.setValue(0);
+      return;
+    }
     const loop = Animated.loop(
       Animated.timing(slide, {
         toValue: 1,
@@ -446,7 +485,7 @@ export function FirePriceUnderline({
     );
     loop.start();
     return () => loop.stop();
-  }, [slide]);
+  }, [motionAllowed, slide]);
 
   const effectiveW = width ?? measuredW;
   const tx = slide.interpolate({ inputRange: [0, 1], outputRange: [0, -effectiveW] });

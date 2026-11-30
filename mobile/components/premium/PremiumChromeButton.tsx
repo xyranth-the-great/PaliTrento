@@ -1,8 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  AccessibilityInfo,
   Animated,
-  AppState,
   Easing,
   LayoutChangeEvent,
   Pressable,
@@ -12,6 +10,7 @@ import {
   ViewStyle,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
+import { useMotionAllowed } from '../../lib/motionPolicy';
 import { FONTS } from '../../lib/theme';
 import { PremiumChrome } from './PremiumChrome';
 import { PremiumGlassPanel } from './PremiumGlassPanel';
@@ -43,35 +42,11 @@ export function PremiumChromeButton({
   accessibilityLabel,
 }: PremiumChromeButtonProps) {
   const [btnWidth, setBtnWidth] = useState(0);
-  const [motionPaused, setMotionPaused] = useState(true);
+  const motionAllowed = useMotionAllowed(!disabled);
+  const motionPaused = !motionAllowed;
 
   const pulse = useRef(new Animated.Value(0)).current;
   const shine = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    let mounted = true;
-    const updateMotion = async () => {
-      try {
-        const reduced = await AccessibilityInfo.isReduceMotionEnabled();
-        if (mounted) setMotionPaused(reduced || AppState.currentState !== 'active');
-      } catch {
-        if (mounted) setMotionPaused(true);
-      }
-    };
-    updateMotion();
-    const motionSub = AccessibilityInfo.addEventListener('reduceMotionChanged', (reduced) =>
-      setMotionPaused(reduced || AppState.currentState !== 'active')
-    );
-    const appSub = AppState.addEventListener('change', (state) => {
-      if (state !== 'active') setMotionPaused(true);
-      else updateMotion();
-    });
-    return () => {
-      mounted = false;
-      motionSub.remove();
-      appSub.remove();
-    };
-  }, []);
 
   useEffect(() => {
     if (motionPaused || disabled || btnWidth <= 0) {

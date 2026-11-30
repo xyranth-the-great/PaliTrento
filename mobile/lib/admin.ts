@@ -35,6 +35,7 @@ export interface AdminAccount {
   auth_banned?: boolean;
   is_premium?: boolean;
   premium_ends_at?: string | null;
+  subscription_status?: string | null;
   recent_actions?: AccountModerationActionRecord[];
 }
 
@@ -185,6 +186,8 @@ export interface AdminMarketplaceStore {
   trade_category: string;
   barangay?: string | null;
   trn_code: string;
+  approval_status?: string | null;
+  is_suspended?: boolean | null;
   marketplace_removed_at?: string | null;
   marketplace_removal_reason?: string | null;
 }
@@ -412,15 +415,14 @@ export async function adminGetDashboardCounts(): Promise<AdminDashboardCounts> {
 // Restore Suspended Store (parity with admin-verification.js)
 // ---------------------------------------------------------------------------
 export async function adminRestoreSuspendedStore(store: Record<string, any>): Promise<void> {
-  const hasAllPermits = [
-    store.barangay_clearance_image_url,
-    store.cedula_image_url,
-    store.business_permit_image_url,
-  ].every((url) => typeof url === 'string' && url.trim().length > 0);
+  const allPermitsApproved =
+    store.barangay_clearance_status === 'APPROVED' &&
+    store.cedula_status === 'APPROVED' &&
+    store.business_permit_status === 'APPROVED';
 
-  const canRestoreAsVerified = store.certificate_status === 'APPROVED' && hasAllPermits;
+  const canRestoreAsVerified = allPermitsApproved;
 
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from('stores')
     .update({
       approval_status: canRestoreAsVerified ? 'APPROVED' : 'PENDING',
@@ -429,8 +431,11 @@ export async function adminRestoreSuspendedStore(store: Record<string, any>): Pr
       suspension_reason: null,
       updated_at: new Date().toISOString(),
     })
-    .eq('id', store.id);
+    .eq('id', store.id)
+    .select('id')
+    .maybeSingle();
   if (error) throw new Error(error.message);
+  if (!data) throw new Error('Could not restore store. Check administrator permissions.');
 }
 
 // ---------------------------------------------------------------------------
@@ -524,7 +529,7 @@ export async function adminGetAllReports(): Promise<{
 export async function adminUpdateReportStatus(params: {
   reportType: 'BUSINESS' | 'PRODUCT';
   reportId: string;
-  status: 'UNDER_REVIEW' | 'RESOLVED' | 'DISMISSED' | 'OPEN';
+  status: 'UNDER_REVIEW' | 'RESOLVED' | 'DISMISSED';
   adminNotes: string | null;
 }): Promise<void> {
   const { data: u } = await supabase.auth.getUser();
@@ -590,10 +595,13 @@ export async function adminGetSupportTicketDetail(
   // Mark unread user messages as read best-effort
   const unreadUserIds = sorted.filter((m) => !m.is_from_admin && !m.read_at).map((m) => m.id);
   if (unreadUserIds.length > 0) {
-    await supabase
+    const { error: readErr } = await supabase
       .from('support_messages')
       .update({ read_at: new Date().toISOString() })
       .in('id', unreadUserIds);
+    if (readErr) {
+      console.warn('adminGetSupportTicketDetail mark read warning:', readErr.message);
+    }
   }
 
   return ticket;
@@ -631,7 +639,7 @@ export async function adminGetMarketplaceListings(): Promise<{
     supabase
       .from('stores')
       .select(
-        'id, user_id, business_name, trade_category, barangay, trn_code, marketplace_removed_at, marketplace_removal_reason'
+        'id, user_id, business_name, trade_category, barangay, trn_code, approval_status, is_suspended, marketplace_removed_at, marketplace_removal_reason'
       )
       .order('business_name'),
     supabase
@@ -669,19 +677,28 @@ export async function adminSetMarketplaceVisibility(params: {
         marketplace_removed_by: null,
         marketplace_removal_reason: null,
       };
-  const { error } = await supabase.from(params.kind).update(update).eq('id', params.id);
+  const { data, error } = await supabase
+    .from(params.kind)
+    .update(update)
+    .eq('id', params.id)
+    .select('id')
+    .maybeSingle();
   if (error) throw new Error(error.message);
+  if (!data) throw new Error('Could not update listing visibility. Check admin permissions.');
 }
 
 export async function adminUpdateProductPriceCap(
   productId: string,
   newCap: number | null
 ): Promise<void> {
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from('products')
     .update({ lgu_srp_ceiling: newCap })
-    .eq('id', productId);
+    .eq('id', productId)
+    .select('id')
+    .maybeSingle();
   if (error) throw new Error(error.message);
+  if (!data) throw new Error('Could not update price cap. Check admin permissions.');
 }
 
 // ---------------------------------------------------------------------------
@@ -783,10 +800,12 @@ export async function adminGetReportsOverview(): Promise<AdminReportsOverview> {
   ]);
 
   if (storesRes.error) throw new Error(storesRes.error.message);
+  if (productsRes.error) throw new Error(productsRes.error.message);
+  if (ordersCountRes.error) throw new Error(ordersCountRes.error.message);
 
   const stores = storesRes.data || [];
   const products = productsRes.data || [];
-  const totalOrders = ordersCountRes.error ? 0 : ordersCountRes.count || 0;
+  const totalOrders = ordersCountRes.count || 0;
 
   let verifiedStores = 0;
   let pendingStores = 0;

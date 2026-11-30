@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import Svg, { Polygon } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
+import { useMotionPolicy } from '../../lib/motionPolicy';
 import { FONTS, RADIUS } from '../../lib/theme';
 import { GOLD_CHROME } from './showcaseConfig';
 import { LiquidGoldSurface } from './LiquidGoldChrome';
@@ -51,6 +52,7 @@ export function WelcomePremiumCelebration({
   onAddProduct,
   onClose,
 }: WelcomePremiumCelebrationProps) {
+  const { reduceMotion } = useMotionPolicy();
   const cardScale = useRef(new Animated.Value(0.9)).current;
   const cardOpacity = useRef(new Animated.Value(0)).current;
   const emblemScale = useRef(new Animated.Value(0)).current;
@@ -62,6 +64,17 @@ export function WelcomePremiumCelebration({
 
   useEffect(() => {
     if (!visible) return;
+    if (reduceMotion) {
+      cardScale.setValue(1);
+      cardOpacity.setValue(1);
+      emblemScale.setValue(1);
+      ringScale.setValue(1);
+      ringOpacity.setValue(0);
+      sparksProg.setValue(1);
+      listOpacity.setValue(1);
+      listY.setValue(0);
+      return;
+    }
     cardScale.setValue(0.9);
     cardOpacity.setValue(0);
     emblemScale.setValue(0);
@@ -106,7 +119,7 @@ export function WelcomePremiumCelebration({
         }),
         Animated.timing(sparksProg, {
           toValue: 1,
-          duration: 1100,
+          duration: 1200,
           easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }),
@@ -136,6 +149,7 @@ export function WelcomePremiumCelebration({
     emblemScale,
     listOpacity,
     listY,
+    reduceMotion,
     ringOpacity,
     ringScale,
     sparksProg,
@@ -143,7 +157,7 @@ export function WelcomePremiumCelebration({
   ]);
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal visible={visible} transparent statusBarTranslucent animationType="fade" onRequestClose={onClose}>
       <View style={styles.backdrop}>
         <Pressable style={styles.scrim} onPress={onClose} />
         <Animated.View
@@ -168,42 +182,51 @@ export function WelcomePremiumCelebration({
                 ]}
               />
 
-              {SPARK_VECTORS.map(([dx, dy, size], idx) => {
-                const tx = sparksProg.interpolate({
-                  inputRange: [0, 0.65, 1],
-                  outputRange: [0, dx, dx * 1.06],
-                });
-                const ty = sparksProg.interpolate({
-                  inputRange: [0, 0.65, 1],
-                  outputRange: [0, dy, dy * 1.06],
-                });
-                const sc = sparksProg.interpolate({
-                  inputRange: [0, 0.2, 0.65, 1],
-                  outputRange: [0, 1.1, 1, 0.5],
-                });
-                const op = sparksProg.interpolate({
-                  inputRange: [0, 0.12, 0.72, 1],
-                  outputRange: [0, 1, 0.9, 0],
-                });
-                return (
-                  <Animated.View
-                    key={idx}
-                    pointerEvents="none"
-                    style={{
-                      position: 'absolute',
-                      opacity: op,
-                      transform: [{ translateX: tx }, { translateY: ty }, { scale: sc }],
-                    }}
-                  >
-                    <Svg width={size} height={size} viewBox="0 0 24 24">
-                      <Polygon
-                        points="12,0 15,9 24,12 15,15 12,24 9,15 0,12 9,9"
-                        fill={idx % 2 === 0 ? '#FFF4DC' : '#FFD45C'}
-                      />
-                    </Svg>
-                  </Animated.View>
-                );
-              })}
+              {!reduceMotion &&
+                SPARK_VECTORS.map(([dx, dy, size, delayMs], idx) => {
+                  const start = Math.min(0.22, delayMs / 1200);
+                  const peak = start + (1 - start) * 0.65;
+                  const popIn = start + (1 - start) * 0.18;
+                  const fadeStart = start + (1 - start) * 0.72;
+                  const tx = sparksProg.interpolate({
+                    inputRange: [0, start, peak, 1],
+                    outputRange: [0, 0, dx, dx * 1.06],
+                    extrapolate: 'clamp',
+                  });
+                  const ty = sparksProg.interpolate({
+                    inputRange: [0, start, peak, 1],
+                    outputRange: [0, 0, dy, dy * 1.06],
+                    extrapolate: 'clamp',
+                  });
+                  const sc = sparksProg.interpolate({
+                    inputRange: [0, start, popIn, peak, 1],
+                    outputRange: [0, 0, 1.1, 1, 0.5],
+                    extrapolate: 'clamp',
+                  });
+                  const op = sparksProg.interpolate({
+                    inputRange: [0, start, popIn, fadeStart, 1],
+                    outputRange: [0, 0, 1, 0.9, 0],
+                    extrapolate: 'clamp',
+                  });
+                  return (
+                    <Animated.View
+                      key={idx}
+                      pointerEvents="none"
+                      style={{
+                        position: 'absolute',
+                        opacity: op,
+                        transform: [{ translateX: tx }, { translateY: ty }, { scale: sc }],
+                      }}
+                    >
+                      <Svg width={size} height={size} viewBox="0 0 24 24">
+                        <Polygon
+                          points="12,0 15,9 24,12 15,15 12,24 9,15 0,12 9,9"
+                          fill={idx % 2 === 0 ? '#FFF4DC' : '#FFD45C'}
+                        />
+                      </Svg>
+                    </Animated.View>
+                  );
+                })}
 
               <Animated.View
                 style={[styles.emblemCircle, { transform: [{ scale: emblemScale }] }]}

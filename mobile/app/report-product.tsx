@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Image,
   KeyboardAvoidingView,
   Platform,
@@ -17,6 +16,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { Button, Card, EmptyState, Field, ScreenHeader } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
+import { appAlert } from '../lib/alert';
 import { supabase } from '../lib/supabase';
 import { peso, UNITS } from '../lib/constants';
 import { PRODUCT_REPORT_REASONS, submitProductReport } from '../lib/support';
@@ -29,7 +29,15 @@ interface ProductPreview {
   unit: string;
   image_url?: string | null;
   image_urls?: string[] | null;
-  stores?: { business_name: string; trn_code: string; user_id?: string | null } | null;
+  marketplace_removed_at?: string | null;
+  stores?: {
+    business_name: string;
+    trn_code: string;
+    user_id?: string | null;
+    verification_status?: string | null;
+    approval_status?: string | null;
+    marketplace_removed_at?: string | null;
+  } | null;
 }
 
 export default function ReportProductScreen() {
@@ -45,38 +53,56 @@ export default function ReportProductScreen() {
   const [submitting, setSubmitting] = useState(false);
   const [reportId, setReportId] = useState<string | null>(null);
 
+  const safeBack = () => (router.canGoBack() ? router.back() : router.replace('/(tabs)'));
+
   useEffect(() => {
     let active = true;
     (async () => {
-      if (!productId) {
+      if (!productId || !session?.user?.id) {
         setLoading(false);
         return;
       }
-      const { data } = await supabase
-        .from('products')
-        .select('id, name, current_price, unit, image_url, image_urls, stores(business_name, trn_code, user_id)')
-        .eq('id', String(productId))
-        .maybeSingle();
-      if (active) {
-        setProduct((data as unknown as ProductPreview) || null);
-        setLoading(false);
+      try {
+        const { data } = await supabase
+          .from('products')
+          .select(
+            'id, name, current_price, unit, image_url, image_urls, marketplace_removed_at, stores(business_name, trn_code, user_id, verification_status, approval_status, marketplace_removed_at)'
+          )
+          .eq('id', String(productId))
+          .maybeSingle();
+        if (active) {
+          const p = (data as unknown as ProductPreview) || null;
+          const isOwner = Boolean(p?.stores?.user_id && p.stores.user_id === session.user.id);
+          const publiclyVisible = Boolean(
+            p &&
+              !p.marketplace_removed_at &&
+              p.stores &&
+              !p.stores.marketplace_removed_at &&
+              (p.stores.verification_status === 'VERIFIED' || p.stores.approval_status === 'APPROVED')
+          );
+          setProduct(isOwner || publiclyVisible ? p : null);
+        }
+      } catch {
+        if (active) setProduct(null);
+      } finally {
+        if (active) setLoading(false);
       }
     })();
     return () => {
       active = false;
     };
-  }, [productId]);
+  }, [productId, session?.user?.id]);
 
   const isOwnProduct = Boolean(session?.user?.id && product?.stores?.user_id === session.user.id);
 
   const handleSubmit = async () => {
-    if (!product) return;
+    if (!product || submitting) return;
     if (!reason) {
-      Alert.alert('Select a reason', 'Please choose why you are reporting this product.');
+      appAlert('Select a reason', 'Please choose why you are reporting this product.');
       return;
     }
     if (!description.trim()) {
-      Alert.alert('Details required', 'Please provide additional details to help administrators review.');
+      appAlert('Details required', 'Please provide additional details to help administrators review.');
       return;
     }
     setSubmitting(true);
@@ -84,7 +110,7 @@ export default function ReportProductScreen() {
       const res = await submitProductReport(product.id, reason, description);
       setReportId(res.reportId || 'Submitted');
     } catch (e: any) {
-      Alert.alert('Could not submit report', e?.message || 'Please try again.');
+      appAlert('Could not submit report', e?.message || 'Please try again.');
     } finally {
       setSubmitting(false);
     }
@@ -96,7 +122,7 @@ export default function ReportProductScreen() {
   return (
     <KeyboardAvoidingView
       style={styles.screen}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <StatusBar style="dark" />
       <ScreenHeader
@@ -114,7 +140,7 @@ export default function ReportProductScreen() {
             icon="basket-outline"
             title="Product not found"
             text="We couldn't find that product to report."
-            action={<Button title="Go back" onPress={() => router.back()} small />}
+            action={<Button title="Go back" onPress={safeBack} small />}
           />
         </View>
       ) : isOwnProduct ? (
@@ -123,7 +149,7 @@ export default function ReportProductScreen() {
             icon="shield-checkmark-outline"
             title="This is your own product"
             text="Business owners cannot report their own product listings."
-            action={<Button title="Go back" onPress={() => router.back()} small />}
+            action={<Button title="Go back" onPress={safeBack} small />}
           />
         </View>
       ) : reportId ? (
@@ -145,7 +171,7 @@ export default function ReportProductScreen() {
             </View>
             <Button
               title="Return to Product"
-              onPress={() => router.back()}
+              onPress={safeBack}
               style={{ width: '100%', marginTop: 8 }}
             />
           </Card>

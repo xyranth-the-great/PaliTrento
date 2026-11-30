@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Share, StyleSheet, Switch, Text, View } from 'react-native';
+import { ActivityIndicator, Platform, Share, StyleSheet, Switch, Text, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { appAlert } from '../../lib/alert';
 import {
   buildChatHistoryExport,
   buildPersonalDataExport,
@@ -9,11 +11,29 @@ import {
   savePrivacyPrefs,
 } from '../../lib/settings';
 import { Button, Card, SectionLabel } from '../ui';
-import { COLORS, FONTS } from '../../lib/theme';
+import { COLORS, FONTS, RADIUS } from '../../lib/theme';
 
 interface Props {
   userId?: string;
   email?: string | null;
+}
+
+function downloadTextOnWeb(filename: string, text: string): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+  try {
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function PrivacyTab({ userId, email }: Props) {
@@ -25,7 +45,8 @@ export function PrivacyTab({ userId, email }: Props) {
 
   useEffect(() => {
     let active = true;
-    loadPrivacyPrefs()
+    setLoading(true);
+    loadPrivacyPrefs(userId)
       .then((loaded) => {
         if (active) setPrefs(loaded);
       })
@@ -35,51 +56,68 @@ export function PrivacyTab({ userId, email }: Props) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [userId]);
 
   const handleSave = async () => {
+    if (saving) return;
     setSaving(true);
     try {
-      await savePrivacyPrefs(prefs);
-      Alert.alert('Saved', 'Your privacy preferences have been saved on this device.');
+      await savePrivacyPrefs(prefs, userId);
+      appAlert('Saved', 'Your privacy preferences have been saved on this device.');
     } catch (e: any) {
-      Alert.alert('Could not save', e?.message || 'Please try again.');
+      appAlert('Could not save', e?.message || 'Please try again.');
     } finally {
       setSaving(false);
     }
   };
 
   const handleExportData = async () => {
-    if (!userId) return;
+    if (!userId || exportingData) return;
     setExportingData(true);
     try {
       const res = await buildPersonalDataExport(userId, email);
-      await Share.share({
-        title: 'PaliTrento Personal Data Export',
-        message: res.text,
-      });
+      if (Platform.OS === 'web') {
+        if (downloadTextOnWeb('palitrento-personal-data.txt', res.text)) {
+          appAlert('Export ready', 'Your personal data file has been downloaded.');
+        } else {
+          appAlert('Export failed', 'Could not trigger browser download right now.');
+        }
+      } else {
+        await Share.share({
+          title: 'PaliTrento Personal Data Export',
+          message: res.text,
+        });
+      }
     } catch (e: any) {
-      Alert.alert('Export failed', e?.message || 'Could not export your data right now.');
+      appAlert('Export failed', e?.message || 'Could not export your data right now.');
     } finally {
       setExportingData(false);
     }
   };
 
   const handleExportChat = async () => {
-    if (!userId) return;
+    if (!userId || exportingChat) return;
     setExportingChat(true);
     try {
       const res = await buildChatHistoryExport(userId, email);
       if (res.messagesCount === 0) {
-        Alert.alert('No chat history', 'You do not have any order chat messages to export yet.');
+        appAlert('No chat history', 'You do not have any order chat messages to export yet.');
         return;
       }
-      await Share.share({
-        title: 'PaliTrento Chat History',
-        message: res.text,
-      });
+      if (Platform.OS === 'web') {
+        if (downloadTextOnWeb('palitrento-chat-history.txt', res.text)) {
+          appAlert('Export ready', 'Your chat history file has been downloaded.');
+        } else {
+          appAlert('Export failed', 'Could not trigger browser download right now.');
+        }
+      } else {
+        await Share.share({
+          title: 'PaliTrento Chat History',
+          message: res.text,
+        });
+      }
     } catch (e: any) {
-      Alert.alert('Export failed', e?.message || 'Could not export chat history right now.');
+      appAlert('Export failed', e?.message || 'Could not export chat history right now.');
     } finally {
       setExportingChat(false);
     }
@@ -126,12 +164,19 @@ export function PrivacyTab({ userId, email }: Props) {
         />
       </Card>
 
+      <View style={styles.noteBox}>
+        <Ionicons name="information-circle-outline" size={16} color={COLORS.primary} />
+        <Text style={styles.noteText}>
+          These preferences are saved locally on this device for your account.
+        </Text>
+      </View>
+
       <Button
         title="Save privacy settings"
         icon="checkmark"
         loading={saving}
         onPress={handleSave}
-        style={{ marginTop: 14 }}
+        style={{ marginTop: 12 }}
       />
 
       <SectionLabel>Your Data</SectionLabel>
@@ -210,4 +255,14 @@ const styles = StyleSheet.create({
   rowDesc: { fontSize: 11.5, fontFamily: FONTS.medium, color: COLORS.muted, marginTop: 2, lineHeight: 16.5 },
   dataHint: { fontSize: 12, fontFamily: FONTS.medium, color: COLORS.muted, lineHeight: 17.5 },
   btnRow: { flexDirection: 'row', gap: 8 },
+  noteBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: COLORS.primarySoft,
+    borderRadius: RADIUS.md,
+    padding: 12,
+    marginTop: 12,
+  },
+  noteText: { flex: 1, fontSize: 11.5, fontFamily: FONTS.medium, color: COLORS.primary, lineHeight: 17 },
 });
