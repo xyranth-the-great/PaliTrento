@@ -93,7 +93,7 @@ export function DangerZoneTab({ userId, role, onRefreshProfile }: Props) {
           'Store deleted',
           'Your store listing, products, and related store history have been permanently removed.'
         );
-        router.replace('/(tabs)/account');
+        router.dismissTo('/(tabs)/account');
       } catch (e: any) {
         appAlert('Deletion failed', e?.message || 'Could not delete your store.');
       } finally {

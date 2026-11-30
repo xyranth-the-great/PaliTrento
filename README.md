@@ -7,7 +7,7 @@ PaliTrento is available as a **website** and an **Android mobile app**. Both ver
 ## Use PaliTrento
 
 - **Website:** [palitrento.online](https://palitrento.online)
-- **Android app:** [Download the latest testing APK](https://github.com/xyranth-the-great/PaliTrento/releases/tag/android-v1.0.0-test.4)
+- **Android app:** [Download the latest testing APK](https://github.com/xyranth-the-great/PaliTrento/releases/tag/android-v1.0.0-test.5)
 
 The Android APK is currently a testing release. It is signed with a development key and is not a Google Play production build.
 

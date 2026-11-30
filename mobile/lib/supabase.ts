@@ -23,6 +23,18 @@ export const supabase = createClient(effectiveUrl, effectiveKey, {
   },
 });
 
+let realtimeChannelSeq = 0;
+
+/**
+ * Generates a unique Realtime channel topic for `postgres_changes` listeners so
+ * overlapping mounts or rapid remounts before async `removeChannel()` finishes
+ * never collide and throw "cannot add postgres_changes callbacks after subscribe()".
+ */
+export function uniqueChannelName(prefix: string): string {
+  realtimeChannelSeq += 1;
+  return `${prefix}-${Date.now()}-${realtimeChannelSeq}`;
+}
+
 if (isSupabaseConfigured) {
   AppState.addEventListener('change', (state) => {
     if (state === 'active') {

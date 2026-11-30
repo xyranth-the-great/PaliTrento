@@ -23,7 +23,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { useAuth } from '../context/AuthContext';
 import { appAlert } from '../lib/alert';
-import { supabase } from '../lib/supabase';
+import { supabase, uniqueChannelName } from '../lib/supabase';
 import {
   Button,
   Card,
@@ -161,7 +161,7 @@ export default function SupportScreen() {
     const ticketId = activeTicket?.id;
     if (!ticketId || !userId) return;
     const channel = supabase
-      .channel(`rn-support-${ticketId}`)
+      .channel(uniqueChannelName(`rn-support-${ticketId}`))
       .on(
         'postgres_changes',
         {

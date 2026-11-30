@@ -19,7 +19,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { appAlert } from '../../lib/alert';
 import { useRequireRole } from '../../lib/guards';
-import { supabase } from '../../lib/supabase';
+import { supabase, uniqueChannelName } from '../../lib/supabase';
 import {
   adminGetSupportTicketDetail,
   adminGetSupportTickets,
@@ -122,7 +122,7 @@ export default function AdminSupportInboxScreen() {
     if (!allowed || !ticketId) return;
     let active = true;
     const ch = supabase
-      .channel(`rn-admin-support-${ticketId}`)
+      .channel(uniqueChannelName(`rn-admin-support-${ticketId}`))
       .on(
         'postgres_changes',
         {

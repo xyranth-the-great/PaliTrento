@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -59,6 +59,7 @@ export default function ProductDetailScreen() {
   const [paymentMethod, setPaymentMethod] = useState('CASH');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [photoIdx, setPhotoIdx] = useState(0);
 
   const safeBack = () => (router.canGoBack() ? router.back() : router.replace('/(tabs)'));
@@ -162,11 +163,12 @@ export default function ProductDetailScreen() {
   };
 
   const handleReserve = async () => {
-    if (submitting) return;
+    if (submitting || submittingRef.current) return;
     if (!session?.user?.id) {
       router.push('/(auth)/login');
       return;
     }
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const { error } = await supabase.from('orders').insert({
@@ -183,11 +185,15 @@ export default function ProductDetailScreen() {
       appAlert(
         'Reserved for pickup!',
         `${qty} × ${product.name} (${peso(total)}) has been sent to ${store.business_name}.`,
-        [{ text: 'View My Orders', onPress: () => router.replace('/(tabs)/orders') }]
+        [
+          { text: 'Keep browsing', style: 'cancel' },
+          { text: 'View My Orders', onPress: () => router.dismissTo('/(tabs)/orders') },
+        ]
       );
     } catch (e: any) {
       appAlert('Could not reserve', e?.message || 'Please try again.');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
