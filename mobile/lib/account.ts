@@ -3,25 +3,38 @@ import { supabase } from './supabase';
 const SUPABASE_URL = process.env.EXPO_PUBLIC_SUPABASE_URL ?? '';
 const SUPABASE_KEY = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ?? '';
 
+export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function isValidEmail(email: string): boolean {
+  return EMAIL_REGEX.test(email.trim());
+}
+
 // ---------------------------------------------------------------------------
 // Email verification codes — same edge functions as the website (email-otp.js)
 // ---------------------------------------------------------------------------
 async function callFunction(name: string, body: Record<string, unknown>) {
-  const res = await fetch(`${SUPABASE_URL}/functions/v1/${name}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${SUPABASE_KEY}` },
-    body: JSON.stringify(body),
-  });
-  let data: any = {};
   try {
-    data = await res.json();
-  } catch {}
-  return { ok: res.ok, data };
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/${name}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${SUPABASE_KEY}` },
+      body: JSON.stringify(body),
+    });
+    let data: any = {};
+    try {
+      data = await res.json();
+    } catch {}
+    return { ok: res.ok, data };
+  } catch {
+    return {
+      ok: false,
+      data: { error: 'Network error. Please check your internet connection and try again.' },
+    };
+  }
 }
 
 export async function sendEmailCode(email: string, purpose = 'verify'): Promise<{ error: string | null; code?: string }> {
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-  const { ok, data } = await callFunction('send-email-otp', { email, code, purpose });
+  // OTP code is generated cryptographically on the server inside send-email-otp
+  const { ok, data } = await callFunction('send-email-otp', { email, purpose });
   if (!ok) {
     return {
       error: data?.code === 'EMAIL_ALREADY_REGISTERED' ? data.error : data?.error || 'Failed to send verification code.',
@@ -107,9 +120,12 @@ export function isRestrictedAuthError(message: string | null | undefined): boole
 // Google sign-in: new accounts must pick Customer or Business owner
 // ---------------------------------------------------------------------------
 export const GOOGLE_ROLE_PENDING_KEY = 'palitrento_google_role_pending';
+export const GOOGLE_ROLE_DONE_KEY_PREFIX = 'palitrento_google_role_done_';
 
-export function isNewGoogleAccount(user: any): boolean {
+export function isNewGoogleAccount(user: any, profile?: Record<string, any> | null): boolean {
   if (user?.app_metadata?.provider !== 'google') return false;
+  if (profile?.role === 'admin') return false;
+  if (user?.user_metadata?.google_role_selected === true) return false;
   const created = Date.parse(user.created_at ?? '');
   const lastSignIn = Date.parse(user.last_sign_in_at ?? '');
   return Number.isFinite(created) && Number.isFinite(lastSignIn) && Math.abs(lastSignIn - created) <= 2 * 60 * 1000;
@@ -118,4 +134,6 @@ export function isNewGoogleAccount(user: any): boolean {
 export async function completeGoogleRegistration(role: 'customer' | 'business_owner') {
   const { error } = await supabase.rpc('complete_google_account_registration', { p_role: role });
   if (error) throw error;
+  // Persist flag in auth user metadata so subsequent logins within 2 min never re-prompt
+  await supabase.auth.updateUser({ data: { google_role_selected: true } }).catch(() => {});
 }

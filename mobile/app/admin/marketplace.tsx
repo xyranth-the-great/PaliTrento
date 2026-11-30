@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -15,8 +14,10 @@ import {
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useLocalSearchParams } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { appAlert } from '../../lib/alert';
+import { useRequireRole } from '../../lib/guards';
 import { CATS, peso } from '../../lib/constants';
 import {
   adminGetMarketplaceListings,
@@ -30,9 +31,12 @@ import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
 
 type Kind = 'stores' | 'products';
 type VisFilter = 'all' | 'public' | 'removed';
+const MAX_PRICE_CAP = 99_999_999.99;
 
 export default function AdminMarketplaceScreen() {
   const insets = useSafeAreaInsets();
+  const router = useRouter();
+  const { allowed, checking } = useRequireRole('admin');
   const params = useLocalSearchParams<{ kind?: string; q?: string }>();
 
   const [kind, setKind] = useState<Kind>(params.kind === 'products' ? 'products' : 'stores');
@@ -68,6 +72,11 @@ export default function AdminMarketplaceScreen() {
   }, [params.kind, params.q]);
 
   const load = useCallback(async () => {
+    if (!allowed) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
     setErrorMsg(null);
     try {
       const res = await adminGetMarketplaceListings();
@@ -79,11 +88,12 @@ export default function AdminMarketplaceScreen() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [allowed]);
 
   useEffect(() => {
+    if (!allowed) return;
     load();
-  }, [load]);
+  }, [allowed, load]);
 
   const storeById = useMemo(() => new Map(stores.map((s) => [s.id, s])), [stores]);
 
@@ -126,10 +136,10 @@ export default function AdminMarketplaceScreen() {
   };
 
   const confirmRemove = async () => {
-    if (!removeTarget) return;
+    if (!removeTarget || savingRemove) return;
     const trimmed = removeReason.trim();
     if (!trimmed) {
-      Alert.alert('Reason required', 'Enter a short reason before hiding this listing.');
+      appAlert('Reason required', 'Enter a short reason before hiding this listing.');
       return;
     }
     setSavingRemove(true);
@@ -143,14 +153,14 @@ export default function AdminMarketplaceScreen() {
       setRemoveTarget(null);
       await load();
     } catch (e: any) {
-      Alert.alert('Action failed', e?.message || 'Could not remove listing.');
+      appAlert('Action failed', e?.message || 'Could not remove listing.');
     } finally {
       setSavingRemove(false);
     }
   };
 
   const handleRestore = (targetKind: Kind, id: string, name: string) => {
-    Alert.alert(
+    appAlert(
       'Restore to marketplace?',
       `Make "${name}" visible in the public marketplace again?`,
       [
@@ -163,7 +173,7 @@ export default function AdminMarketplaceScreen() {
               await adminSetMarketplaceVisibility({ kind: targetKind, id, remove: false });
               await load();
             } catch (e: any) {
-              Alert.alert('Restore failed', e?.message || 'Could not restore listing.');
+              appAlert('Restore failed', e?.message || 'Could not restore listing.');
             } finally {
               setRestoringId(null);
             }
@@ -179,14 +189,14 @@ export default function AdminMarketplaceScreen() {
   };
 
   const savePriceCap = async (clear = false) => {
-    if (!capTarget) return;
+    if (!capTarget || savingCap) return;
     let nextCap: number | null = null;
     if (!clear) {
       const raw = capValue.trim();
       if (raw !== '') {
         const parsed = Number(raw);
-        if (!Number.isFinite(parsed) || parsed < 0) {
-          Alert.alert('Invalid amount', 'Enter a valid price cap of 0 or more, or clear the cap.');
+        if (!Number.isFinite(parsed) || parsed <= 0 || parsed > MAX_PRICE_CAP) {
+          appAlert('Invalid amount', 'Enter a valid positive price cap (> ₱0), or clear the cap.');
           return;
         }
         nextCap = Math.round(parsed * 100) / 100;
@@ -203,7 +213,7 @@ export default function AdminMarketplaceScreen() {
     try {
       await adminUpdateProductPriceCap(capTarget.id, nextCap);
       setCapTarget(null);
-      Alert.alert(
+      appAlert(
         'Price cap updated',
         nextCap == null
           ? `Price cap cleared for "${capTarget.name}".`
@@ -211,11 +221,21 @@ export default function AdminMarketplaceScreen() {
       );
       await load();
     } catch (e: any) {
-      Alert.alert('Could not save cap', e?.message || 'Ensure you are signed in as an admin.');
+      appAlert('Could not save cap', e?.message || 'Ensure you are signed in as an admin.');
     } finally {
       setSavingCap(false);
     }
   };
+
+  if (checking) {
+    return (
+      <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!allowed) return null;
 
   const activeCount = kind === 'stores' ? filteredStores.length : filteredProducts.length;
 
@@ -225,6 +245,7 @@ export default function AdminMarketplaceScreen() {
       <ScreenHeader
         title="Marketplace & price caps"
         subtitle={`${activeCount} ${kind === 'stores' ? 'store' : 'product'}${activeCount === 1 ? '' : 's'}`}
+        fallbackHref="/(tabs)/admin"
       />
 
       <ScrollView
@@ -379,6 +400,9 @@ export default function AdminMarketplaceScreen() {
               const st = storeById.get(p.store_id);
               const removed = Boolean(p.marketplace_removed_at);
               const hiddenWithStore = !removed && Boolean(st?.marketplace_removed_at);
+              const storeNotLive = Boolean(
+                st && (st.is_suspended || (st.approval_status && st.approval_status !== 'APPROVED'))
+              );
               const overCap =
                 p.lgu_srp_ceiling != null && Number(p.current_price) > Number(p.lgu_srp_ceiling);
 
@@ -403,9 +427,11 @@ export default function AdminMarketplaceScreen() {
                           ? 'Removed'
                           : hiddenWithStore
                             ? 'Hidden with store'
-                            : 'In marketplace'
+                            : storeNotLive
+                              ? 'Hidden via store status'
+                              : 'In marketplace'
                       }
-                      tone={removed || hiddenWithStore ? 'bad' : 'ok'}
+                      tone={removed || hiddenWithStore ? 'bad' : storeNotLive ? 'warn' : 'ok'}
                     />
                     {p.lgu_srp_ceiling != null ? (
                       <StatusPill
@@ -416,6 +442,18 @@ export default function AdminMarketplaceScreen() {
                       <StatusPill label="No price cap" tone="muted" />
                     )}
                   </View>
+
+                  {storeNotLive && st ? (
+                    <Pressable
+                      onPress={() => router.push({ pathname: '/admin/store/[id]', params: { id: st.id } })}
+                      style={styles.storeLinkRow}
+                    >
+                      <Ionicons name="storefront-outline" size={13} color={COLORS.primary} />
+                      <Text style={styles.storeLinkText}>
+                        Store is {st.is_suspended ? 'suspended' : st.approval_status?.toLowerCase()} — Review store →
+                      </Text>
+                    </Pressable>
+                  ) : null}
 
                   {removed && p.marketplace_removal_reason ? (
                     <View style={styles.reasonBox}>
@@ -472,12 +510,13 @@ export default function AdminMarketplaceScreen() {
       <Modal
         visible={Boolean(removeTarget)}
         transparent
+        statusBarTranslucent
         animationType="slide"
         onRequestClose={() => { if (!savingRemove) setRemoveTarget(null); }}
       >
         <KeyboardAvoidingView
           style={{ flex: 1, justifyContent: 'flex-end' }}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         >
           <Pressable
             style={styles.backdrop}
@@ -528,12 +567,13 @@ export default function AdminMarketplaceScreen() {
       <Modal
         visible={Boolean(capTarget)}
         transparent
+        statusBarTranslucent
         animationType="slide"
         onRequestClose={() => { if (!savingCap) setCapTarget(null); }}
       >
         <KeyboardAvoidingView
           style={{ flex: 1, justifyContent: 'flex-end' }}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         >
           <Pressable style={styles.backdrop} onPress={() => !savingCap && setCapTarget(null)} />
           <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 16) + 8 }]}>
@@ -552,23 +592,13 @@ export default function AdminMarketplaceScreen() {
               style={styles.input}
             />
             <View style={styles.modalBtnRow}>
-              {capTarget?.lgu_srp_ceiling != null ? (
-                <Button
-                  title="Clear cap"
-                  variant="danger"
-                  disabled={savingCap}
-                  onPress={() => savePriceCap(true)}
-                  style={{ flex: 1 }}
-                />
-              ) : (
-                <Button
-                  title="Cancel"
-                  variant="outline"
-                  disabled={savingCap}
-                  onPress={() => setCapTarget(null)}
-                  style={{ flex: 1 }}
-                />
-              )}
+              <Button
+                title="Cancel"
+                variant="outline"
+                disabled={savingCap}
+                onPress={() => setCapTarget(null)}
+                style={{ flex: 1 }}
+              />
               <Button
                 title="Save cap"
                 variant="primary"
@@ -577,6 +607,16 @@ export default function AdminMarketplaceScreen() {
                 style={{ flex: 1 }}
               />
             </View>
+            {capTarget?.lgu_srp_ceiling != null ? (
+              <Button
+                title="Clear existing cap"
+                variant="danger"
+                small
+                disabled={savingCap}
+                onPress={() => savePriceCap(true)}
+                style={{ marginTop: 8 }}
+              />
+            ) : null}
           </View>
         </KeyboardAvoidingView>
       </Modal>
@@ -684,4 +724,15 @@ const styles = StyleSheet.create({
     textAlignVertical: 'top',
   },
   modalBtnRow: { flexDirection: 'row', gap: 10, marginTop: 16 },
+  storeLinkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingVertical: 4,
+  },
+  storeLinkText: {
+    fontSize: 12,
+    fontFamily: FONTS.bold,
+    color: COLORS.primary,
+  },
 });

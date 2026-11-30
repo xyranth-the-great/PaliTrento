@@ -8,16 +8,13 @@ export async function sendEmailOTP(email, purpose = 'verify') {
     return { error: new Error('Supabase not configured') };
   }
 
-  // Generate 6-digit code
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-
   const res = await fetch(SEND_OTP_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${supabase.supabaseKey}`,
     },
-    body: JSON.stringify({ email, code, purpose }),
+    body: JSON.stringify({ email, purpose }),
   });
 
   const data = await res.json();
@@ -25,10 +22,10 @@ export async function sendEmailOTP(email, purpose = 'verify') {
   if (!res.ok) {
     const error = new Error(data.error || 'Failed to send code');
     error.code = data.code;
-    return { error, code: null };
+    return { error };
   }
 
-  return { error: null, code };
+  return { error: null };
 }
 
 export async function verifyEmailOTP(email, code, purpose = 'verify') {

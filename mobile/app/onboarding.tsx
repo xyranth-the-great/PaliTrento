@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Animated,
   FlatList,
@@ -50,29 +50,36 @@ const SLIDES = [
 export default function OnboardingScreen() {
   const router = useRouter();
   const { width } = useWindowDimensions();
+  const safeWidth = Math.max(1, width);
   const listRef = useRef<FlatList>(null);
   const scrollX = useRef(new Animated.Value(0)).current;
   const [index, setIndex] = useState(0);
+  const indexRef = useRef(0);
+  indexRef.current = index;
 
-  const onScroll = Animated.event(
-    [{ nativeEvent: { contentOffset: { x: scrollX } } }],
-    {
-      useNativeDriver: false,
-      listener: (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-        if (!width) return;
-        const next = Math.round(e.nativeEvent.contentOffset.x / width);
-        if (next !== index && next >= 0 && next < SLIDES.length) {
-          setIndex(next);
+  const onScroll = useMemo(
+    () =>
+      Animated.event(
+        [{ nativeEvent: { contentOffset: { x: scrollX } } }],
+        {
+          useNativeDriver: false,
+          listener: (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+            if (!safeWidth) return;
+            const next = Math.round(e.nativeEvent.contentOffset.x / safeWidth);
+            if (next !== indexRef.current && next >= 0 && next < SLIDES.length) {
+              setIndex(next);
+            }
+          },
         }
-      },
-    }
+      ),
+    [safeWidth, scrollX]
   );
 
   const handleNext = () => {
     if (index < SLIDES.length - 1) {
       const next = index + 1;
       setIndex(next);
-      listRef.current?.scrollToOffset({ offset: next * width, animated: true });
+      listRef.current?.scrollToOffset({ offset: next * safeWidth, animated: true });
     } else {
       router.push('/permissions');
     }
@@ -110,7 +117,7 @@ export default function OnboardingScreen() {
         onScroll={onScroll}
         scrollEventThrottle={16}
         renderItem={({ item, index: slideIdx }) => {
-          const inputRange = [(slideIdx - 1) * width, slideIdx * width, (slideIdx + 1) * width];
+          const inputRange = [(slideIdx - 1) * safeWidth, slideIdx * safeWidth, (slideIdx + 1) * safeWidth];
           const heroScale = scrollX.interpolate({
             inputRange,
             outputRange: [0.84, 1, 0.84],
@@ -148,7 +155,7 @@ export default function OnboardingScreen() {
       <View style={styles.footer}>
         <View style={styles.dots}>
           {SLIDES.map((s, i) => {
-            const inputRange = [(i - 1) * width, i * width, (i + 1) * width];
+            const inputRange = [(i - 1) * safeWidth, i * safeWidth, (i + 1) * safeWidth];
             const dotWidth = scrollX.interpolate({
               inputRange,
               outputRange: [8, 24, 8],

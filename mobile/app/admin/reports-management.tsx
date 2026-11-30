@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -17,6 +16,8 @@ import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { appAlert } from '../../lib/alert';
+import { useRequireRole } from '../../lib/guards';
 import {
   AdminBusinessReport,
   adminGetAllReports,
@@ -38,6 +39,7 @@ const REPORT_TAB_KEYS: readonly ReportTab[] = ['business', 'product'];
 export default function AdminReportsManagementScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const { allowed, checking } = useRequireRole('admin');
   const params = useLocalSearchParams<{ tab?: string }>();
 
   const [tab, setTab] = useState<ReportTab>(params.tab === 'product' ? 'product' : 'business');
@@ -66,6 +68,11 @@ export default function AdminReportsManagementScreen() {
   }, [params.tab]);
 
   const load = useCallback(async () => {
+    if (!allowed) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
     setErrorMsg(null);
     try {
       const res = await adminGetAllReports();
@@ -77,11 +84,12 @@ export default function AdminReportsManagementScreen() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [allowed]);
 
   useEffect(() => {
+    if (!allowed) return;
     load();
-  }, [load]);
+  }, [allowed, load]);
 
   const openBusinessCount = useMemo(
     () => businessReports.filter((r) => r.status === 'OPEN' || r.status === 'UNDER_REVIEW').length,
@@ -127,7 +135,7 @@ export default function AdminReportsManagementScreen() {
   };
 
   const handleStatusUpdate = async (newStatus: 'UNDER_REVIEW' | 'RESOLVED' | 'DISMISSED') => {
-    if (!selected) return;
+    if (!selected || updatingStatus) return;
     setUpdatingStatus(newStatus);
     try {
       await adminUpdateReportStatus({
@@ -137,14 +145,24 @@ export default function AdminReportsManagementScreen() {
         adminNotes: notes,
       });
       setSelected(null);
-      Alert.alert('Updated', `Report marked as ${REPORT_STATUS_META[newStatus]?.label || newStatus}.`);
+      appAlert('Updated', `Report marked as ${REPORT_STATUS_META[newStatus]?.label || newStatus}.`);
       await load();
     } catch (e: any) {
-      Alert.alert('Update failed', e?.message || 'Could not update report status.');
+      appAlert('Update failed', e?.message || 'Could not update report status.');
     } finally {
       setUpdatingStatus(null);
     }
   };
+
+  if (checking) {
+    return (
+      <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!allowed) return null;
 
   const reasonOptions = tab === 'business' ? BUSINESS_REPORT_REASON_LIST : PRODUCT_REPORT_REASON_LIST;
   const activeList = tab === 'business' ? filteredBusiness : filteredProduct;
@@ -155,6 +173,7 @@ export default function AdminReportsManagementScreen() {
       <ScreenHeader
         title="Reports management"
         subtitle={`${openBusinessCount + openProductCount} open / under review`}
+        fallbackHref="/(tabs)/admin"
       />
 
       <ScrollView
@@ -292,7 +311,7 @@ export default function AdminReportsManagementScreen() {
                             <Text style={styles.itemTitle} numberOfLines={1}>
                               {r.stores?.business_name || 'Unknown Business'}
                             </Text>
-                            <Text style={styles.itemSub} numberOfLines={1}>
+                            <Text style={styles.itemSub} numberOfLines={2}>
                               {r.stores?.trn_code || 'No TRN'} • Reporter:{' '}
                               {r.profiles?.full_name || r.profiles?.email || 'Unknown'}
                             </Text>
@@ -328,7 +347,7 @@ export default function AdminReportsManagementScreen() {
                             <Text style={styles.itemTitle} numberOfLines={1}>
                               {r.products?.name || 'Unknown Product'}
                             </Text>
-                            <Text style={styles.itemSub} numberOfLines={1}>
+                            <Text style={styles.itemSub} numberOfLines={2}>
                               {r.stores?.business_name || 'Unknown Store'} • Reporter:{' '}
                               {r.profiles?.full_name || r.profiles?.email || 'Unknown'}
                             </Text>
@@ -364,12 +383,13 @@ export default function AdminReportsManagementScreen() {
       <Modal
         visible={Boolean(selected)}
         transparent
+        statusBarTranslucent
         animationType="slide"
         onRequestClose={() => { if (!updatingStatus) setSelected(null); }}
       >
         <KeyboardAvoidingView
           style={{ flex: 1, justifyContent: 'flex-end' }}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         >
           <Pressable style={styles.backdrop} onPress={() => !updatingStatus && setSelected(null)} />
           <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 16) + 8 }]}>
@@ -492,6 +512,7 @@ export default function AdminReportsManagementScreen() {
                 <Button
                   title="Close"
                   variant="outline"
+                  disabled={Boolean(updatingStatus)}
                   onPress={() => setSelected(null)}
                   style={{ marginTop: 10 }}
                 />

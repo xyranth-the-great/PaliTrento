@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -16,6 +15,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { Button, Card, EmptyState, Field, ScreenHeader, StatusPill } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
+import { appAlert } from '../lib/alert';
 import { supabase } from '../lib/supabase';
 import { BUSINESS_REPORT_REASONS, submitBusinessReport } from '../lib/support';
 import { COLORS, FONTS, RADIUS } from '../lib/theme';
@@ -27,6 +27,8 @@ interface StorePreview {
   trn_code: string;
   barangay: string;
   verification_status?: string | null;
+  approval_status?: string | null;
+  marketplace_removed_at?: string | null;
 }
 
 export default function ReportBusinessScreen() {
@@ -42,38 +44,52 @@ export default function ReportBusinessScreen() {
   const [submitting, setSubmitting] = useState(false);
   const [reportId, setReportId] = useState<string | null>(null);
 
+  const safeBack = () => (router.canGoBack() ? router.back() : router.replace('/(tabs)'));
+
   useEffect(() => {
     let active = true;
     (async () => {
-      if (!storeId) {
+      if (!storeId || !session?.user?.id) {
         setLoading(false);
         return;
       }
-      const { data } = await supabase
-        .from('stores')
-        .select('id, user_id, business_name, trn_code, barangay, verification_status')
-        .eq('id', String(storeId))
-        .maybeSingle();
-      if (active) {
-        setStore((data as StorePreview) || null);
-        setLoading(false);
+      try {
+        const { data } = await supabase
+          .from('stores')
+          .select('id, user_id, business_name, trn_code, barangay, verification_status, approval_status, marketplace_removed_at')
+          .eq('id', String(storeId))
+          .maybeSingle();
+        if (active) {
+          const s = (data as StorePreview) || null;
+          const isOwner = Boolean(s?.user_id && s.user_id === session.user.id);
+          const publiclyVisible = Boolean(
+            s &&
+              !s.marketplace_removed_at &&
+              (s.verification_status === 'VERIFIED' || s.approval_status === 'APPROVED')
+          );
+          setStore(isOwner || publiclyVisible ? s : null);
+        }
+      } catch {
+        if (active) setStore(null);
+      } finally {
+        if (active) setLoading(false);
       }
     })();
     return () => {
       active = false;
     };
-  }, [storeId]);
+  }, [session?.user?.id, storeId]);
 
   const isOwnStore = Boolean(session?.user?.id && store?.user_id === session.user.id);
 
   const handleSubmit = async () => {
-    if (!store) return;
+    if (!store || submitting) return;
     if (!reason) {
-      Alert.alert('Select a reason', 'Please choose why you are reporting this business.');
+      appAlert('Select a reason', 'Please choose why you are reporting this business.');
       return;
     }
     if (!description.trim()) {
-      Alert.alert('Details required', 'Please provide additional details to help administrators review.');
+      appAlert('Details required', 'Please provide additional details to help administrators review.');
       return;
     }
     setSubmitting(true);
@@ -81,7 +97,7 @@ export default function ReportBusinessScreen() {
       const res = await submitBusinessReport(store.id, reason, description);
       setReportId(res.reportId || 'Submitted');
     } catch (e: any) {
-      Alert.alert('Could not submit report', e?.message || 'Please try again.');
+      appAlert('Could not submit report', e?.message || 'Please try again.');
     } finally {
       setSubmitting(false);
     }
@@ -90,7 +106,7 @@ export default function ReportBusinessScreen() {
   return (
     <KeyboardAvoidingView
       style={styles.screen}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <StatusBar style="dark" />
       <ScreenHeader
@@ -108,7 +124,7 @@ export default function ReportBusinessScreen() {
             icon="storefront-outline"
             title="Business not found"
             text="We couldn't find that business to report."
-            action={<Button title="Go back" onPress={() => router.back()} small />}
+            action={<Button title="Go back" onPress={safeBack} small />}
           />
         </View>
       ) : isOwnStore ? (
@@ -117,7 +133,7 @@ export default function ReportBusinessScreen() {
             icon="shield-checkmark-outline"
             title="This is your own business"
             text="Business owners cannot report their own store."
-            action={<Button title="Go back" onPress={() => router.back()} small />}
+            action={<Button title="Go back" onPress={safeBack} small />}
           />
         </View>
       ) : reportId ? (
@@ -139,7 +155,7 @@ export default function ReportBusinessScreen() {
             </View>
             <Button
               title={`Return to ${store.business_name}`}
-              onPress={() => router.back()}
+              onPress={safeBack}
               style={{ width: '100%', marginTop: 8 }}
             />
           </Card>

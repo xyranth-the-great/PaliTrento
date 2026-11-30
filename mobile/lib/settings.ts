@@ -10,6 +10,22 @@ import {
 export const NOTIF_STORAGE_KEY = 'palitrento_notifications';
 export const PRIVACY_STORAGE_KEY = 'palitrento_privacy';
 
+function notifStorageKey(userId: string): string {
+  return `${NOTIF_STORAGE_KEY}_${userId}`;
+}
+
+function privacyStorageKey(userId?: string): string {
+  return userId ? `${PRIVACY_STORAGE_KEY}_${userId}` : PRIVACY_STORAGE_KEY;
+}
+
+function chunkArray<T>(items: T[], size = 100): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
+
 export interface PrivacyPreferences {
   show_name: boolean;
   show_barangay: boolean;
@@ -30,28 +46,24 @@ export const DEFAULT_PRIVACY_PREFS: PrivacyPreferences = {
 // Notification Preferences (parity with settings.js & notification_preferences)
 // ---------------------------------------------------------------------------
 export async function loadNotificationPrefs(userId: string): Promise<NotificationPreferences> {
+  const key = notifStorageKey(userId);
   try {
-    const [optOut, applied, dbRes] = await Promise.all([
-      AsyncStorage.getItem(`${MOBILE_PUSH_OPTOUT_PREFIX}${userId}`).catch(() => null),
-      AsyncStorage.getItem(`${MOBILE_PUSH_DEFAULT_APPLIED_PREFIX}${userId}`).catch(() => null),
-      supabase
-        .from('notification_preferences')
-        .select('orders, messages, price_caps, store_announcements, push')
-        .eq('id', userId)
-        .maybeSingle(),
-    ]);
-    const needsMobileDefault = optOut !== '1' && applied !== '1';
+    const dbRes = await supabase
+      .from('notification_preferences')
+      .select('orders, messages, price_caps, store_announcements, push')
+      .eq('id', userId)
+      .maybeSingle();
 
     if (!dbRes.error && dbRes.data) {
       const data = dbRes.data;
       const prefs: NotificationPreferences = {
         orders: data.orders ?? true,
         messages: data.messages ?? true,
-        price_caps: needsMobileDefault ? true : (data.price_caps ?? true),
-        store_announcements: needsMobileDefault ? true : (data.store_announcements ?? true),
-        push: needsMobileDefault ? true : (data.push ?? true),
+        price_caps: data.price_caps ?? true,
+        store_announcements: data.store_announcements ?? true,
+        push: data.push ?? true,
       };
-      await AsyncStorage.setItem(NOTIF_STORAGE_KEY, JSON.stringify(prefs));
+      await AsyncStorage.setItem(key, JSON.stringify(prefs)).catch(() => {});
       return prefs;
     }
   } catch {
@@ -59,7 +71,7 @@ export async function loadNotificationPrefs(userId: string): Promise<Notificatio
   }
 
   try {
-    const cached = await AsyncStorage.getItem(NOTIF_STORAGE_KEY);
+    const cached = await AsyncStorage.getItem(key);
     if (cached) {
       const parsed = JSON.parse(cached);
       return {
@@ -81,14 +93,6 @@ export async function saveNotificationPrefs(
   userId: string,
   prefs: NotificationPreferences
 ): Promise<void> {
-  await AsyncStorage.setItem(NOTIF_STORAGE_KEY, JSON.stringify(prefs));
-  await AsyncStorage.setItem(`${MOBILE_PUSH_DEFAULT_APPLIED_PREFIX}${userId}`, '1');
-  if (prefs.push) {
-    await AsyncStorage.removeItem(`${MOBILE_PUSH_OPTOUT_PREFIX}${userId}`);
-  } else {
-    await AsyncStorage.setItem(`${MOBILE_PUSH_OPTOUT_PREFIX}${userId}`, '1');
-  }
-
   const { error } = await supabase
     .from('notification_preferences')
     .upsert(
@@ -104,14 +108,22 @@ export async function saveNotificationPrefs(
       { onConflict: 'id' }
     );
   if (error) throw new Error(error.message);
+
+  await AsyncStorage.setItem(notifStorageKey(userId), JSON.stringify(prefs)).catch(() => {});
+  await AsyncStorage.setItem(`${MOBILE_PUSH_DEFAULT_APPLIED_PREFIX}${userId}`, '1').catch(() => {});
+  if (prefs.push) {
+    await AsyncStorage.removeItem(`${MOBILE_PUSH_OPTOUT_PREFIX}${userId}`).catch(() => {});
+  } else {
+    await AsyncStorage.setItem(`${MOBILE_PUSH_OPTOUT_PREFIX}${userId}`, '1').catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Privacy Preferences (AsyncStorage — matches website localStorage key)
+// Privacy Preferences (per-user device storage)
 // ---------------------------------------------------------------------------
-export async function loadPrivacyPrefs(): Promise<PrivacyPreferences> {
+export async function loadPrivacyPrefs(userId?: string): Promise<PrivacyPreferences> {
   try {
-    const raw = await AsyncStorage.getItem(PRIVACY_STORAGE_KEY);
+    const raw = await AsyncStorage.getItem(privacyStorageKey(userId));
     if (raw) {
       const parsed = JSON.parse(raw);
       return {
@@ -128,12 +140,15 @@ export async function loadPrivacyPrefs(): Promise<PrivacyPreferences> {
   return { ...DEFAULT_PRIVACY_PREFS };
 }
 
-export async function savePrivacyPrefs(prefs: PrivacyPreferences): Promise<void> {
-  await AsyncStorage.setItem(PRIVACY_STORAGE_KEY, JSON.stringify(prefs));
+export async function savePrivacyPrefs(
+  prefs: PrivacyPreferences,
+  userId?: string
+): Promise<void> {
+  await AsyncStorage.setItem(privacyStorageKey(userId), JSON.stringify(prefs));
 }
 
 // ---------------------------------------------------------------------------
-// Personal Data & Chat History Export (parity with settings.js getUserOrderIds)
+// Personal Data & Chat History Export (chunked for >100 orders)
 // ---------------------------------------------------------------------------
 async function getUserOrderIds(userId: string): Promise<string[]> {
   const { data: stores, error: storeErr } = await supabase
@@ -156,35 +171,55 @@ async function getUserOrderIds(userId: string): Promise<string[]> {
   return (orders || []).map((o: { id: string }) => o.id);
 }
 
+async function fetchOrdersByIds(orderIds: string[]) {
+  if (orderIds.length === 0) return [];
+  const all: any[] = [];
+  for (const chunk of chunkArray(orderIds, 100)) {
+    const { data, error } = await supabase
+      .from('orders')
+      .select('id, status, quantity, total_price, payment_method, created_at')
+      .in('id', chunk);
+    if (error) throw new Error(error.message);
+    if (data) all.push(...data);
+  }
+  all.sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+  return all;
+}
+
+async function fetchMessagesByOrderIds(orderIds: string[], ascending: boolean) {
+  if (orderIds.length === 0) return [];
+  const all: any[] = [];
+  for (const chunk of chunkArray(orderIds, 100)) {
+    const { data, error } = await supabase
+      .from('messages')
+      .select('id, order_id, sender_id, content, created_at')
+      .in('order_id', chunk);
+    if (error) throw new Error(error.message);
+    if (data) all.push(...data);
+  }
+  all.sort((a, b) => {
+    const diff = new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
+    return ascending ? diff : -diff;
+  });
+  return all;
+}
+
 export async function buildPersonalDataExport(
   userId: string,
   email?: string | null
 ): Promise<{ text: string; ordersCount: number; messagesCount: number }> {
   const orderIds = await getUserOrderIds(userId);
-  const safeIds = orderIds.length ? orderIds : ['00000000-0000-0000-0000-000000000000'];
 
-  const [profileRes, ordersRes, messagesRes] = await Promise.all([
+  const [profileRes, orders, allMessages] = await Promise.all([
     supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
-    supabase
-      .from('orders')
-      .select('id, status, quantity, total_price, payment_method, created_at')
-      .in('id', safeIds)
-      .order('created_at', { ascending: false }),
-    supabase
-      .from('messages')
-      .select('id, order_id, sender_id, content, created_at')
-      .in('order_id', safeIds)
-      .order('created_at', { ascending: false })
-      .limit(200),
+    fetchOrdersByIds(orderIds),
+    fetchMessagesByOrderIds(orderIds, false),
   ]);
 
   if (profileRes.error) throw new Error(profileRes.error.message);
-  if (ordersRes.error) throw new Error(ordersRes.error.message);
-  if (messagesRes.error) throw new Error(messagesRes.error.message);
 
   const profile = profileRes.data || {};
-  const orders = ordersRes.data || [];
-  const messages = messagesRes.data || [];
+  const messages = allMessages.slice(0, 200);
 
   const lines: string[] = [
     'PALITRENTO — PERSONAL DATA EXPORT',
@@ -218,7 +253,7 @@ export async function buildPersonalDataExport(
     if (orders.length > 50) lines.push(`...and ${orders.length - 50} earlier orders.`);
   }
 
-  lines.push('', `CHAT MESSAGES (${messages.length})`);
+  lines.push('', `CHAT MESSAGES (${allMessages.length})`);
   if (messages.length === 0) {
     lines.push('No messages recorded.');
   } else {
@@ -229,13 +264,13 @@ export async function buildPersonalDataExport(
         : '';
       lines.push(`[${ts}] (#${String(m.order_id).slice(0, 8)}) ${who}: ${m.content || ''}`);
     });
-    if (messages.length > 50) lines.push(`...and ${messages.length - 50} older messages.`);
+    if (allMessages.length > 50) lines.push(`...and ${allMessages.length - 50} older messages.`);
   }
 
   return {
     text: lines.join('\n'),
     ordersCount: orders.length,
-    messagesCount: messages.length,
+    messagesCount: allMessages.length,
   };
 }
 
@@ -248,14 +283,7 @@ export async function buildChatHistoryExport(
     return { text: '', messagesCount: 0 };
   }
 
-  const { data: messages, error } = await supabase
-    .from('messages')
-    .select('id, order_id, sender_id, content, created_at')
-    .in('order_id', orderIds)
-    .order('created_at', { ascending: true });
-
-  if (error) throw new Error(error.message);
-  const rows = messages || [];
+  const rows = await fetchMessagesByOrderIds(orderIds, true);
   if (rows.length === 0) return { text: '', messagesCount: 0 };
 
   const lines: string[] = [
@@ -278,9 +306,38 @@ export async function buildChatHistoryExport(
 }
 
 // ---------------------------------------------------------------------------
-// Danger Zone: Delete Account & Delete Store (exact parity with settings.js)
+// Recursive Storage Cleanup Helper
 // ---------------------------------------------------------------------------
-export async function deleteMyAccount(): Promise<void> {
+async function removeStorageFolderRecursive(bucket: string, prefix: string): Promise<void> {
+  try {
+    const { data: entries } = await supabase.storage.from(bucket).list(prefix, { limit: 200 });
+    if (!entries || entries.length === 0) return;
+
+    const filesToDelete: string[] = [];
+    for (const entry of entries) {
+      const fullPath = `${prefix}/${entry.name}`;
+      // Supabase storage returns folders with id === null and metadata === null
+      if (entry.id === null && !entry.metadata) {
+        await removeStorageFolderRecursive(bucket, fullPath);
+      } else {
+        filesToDelete.push(fullPath);
+      }
+    }
+
+    if (filesToDelete.length > 0) {
+      for (const batch of chunkArray(filesToDelete, 100)) {
+        await supabase.storage.from(bucket).remove(batch);
+      }
+    }
+  } catch {
+    // Non-fatal post-delete storage cleanup
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Danger Zone: Delete Account & Delete Store
+// ---------------------------------------------------------------------------
+export async function deleteMyAccount(onBeforeSignOut?: () => void): Promise<void> {
   const { data, error } = await supabase.functions.invoke('delete-account', {
     body: { confirmation: 'DELETE' },
   });
@@ -303,6 +360,18 @@ export async function deleteMyAccount(): Promise<void> {
     throw new Error(data?.error || 'Account deletion failed.');
   }
 
+  // Clear local PaliTrento AsyncStorage keys before signing out
+  try {
+    const allKeys = await AsyncStorage.getAllKeys();
+    const appKeys = allKeys.filter((k) => k.startsWith('palitrento_'));
+    if (appKeys.length > 0) {
+      await AsyncStorage.multiRemove(appKeys);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  onBeforeSignOut?.();
   await supabase.auth.signOut({ scope: 'local' });
 }
 
@@ -310,7 +379,9 @@ export async function deleteMyStore(userId: string): Promise<void> {
   const { data: stores, error: findErr } = await supabase
     .from('stores')
     .select('id')
-    .eq('user_id', userId);
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .limit(1);
   if (findErr) throw new Error(findErr.message);
   if (!stores || stores.length === 0) {
     throw new Error('No store found for your account.');
@@ -318,29 +389,21 @@ export async function deleteMyStore(userId: string): Promise<void> {
 
   const storeId = stores[0].id;
 
-  // Best-effort storage cleanup matching website settings.js
-  try {
-    const { data: storeImages } = await supabase.storage.from('store-images').list(userId);
-    if (storeImages?.length) {
-      await supabase.storage
-        .from('store-images')
-        .remove(storeImages.map((f) => `${userId}/${f.name}`));
-    }
-  } catch {
-    // Non-fatal
+  // Prevent deleting a store while buyers still have active reservations
+  const { data: activeOrders, error: orderCheckErr } = await supabase
+    .from('orders')
+    .select('id')
+    .eq('store_id', storeId)
+    .in('status', ['PENDING', 'CONFIRMED', 'READY'])
+    .limit(1);
+  if (orderCheckErr) throw new Error(orderCheckErr.message);
+  if (activeOrders && activeOrders.length > 0) {
+    throw new Error(
+      'You still have active orders (Pending, Confirmed, or Ready for Pickup). Complete or cancel them before deleting your store.'
+    );
   }
 
-  try {
-    const { data: productImages } = await supabase.storage.from('product-images').list(userId);
-    if (productImages?.length) {
-      await supabase.storage
-        .from('product-images')
-        .remove(productImages.map((f) => `${userId}/${f.name}`));
-    }
-  } catch {
-    // Non-fatal
-  }
-
+  // Delete database records first so storage assets are never orphaned if DB fails
   const { error: prodDelErr } = await supabase.from('products').delete().eq('store_id', storeId);
   if (prodDelErr) throw new Error(prodDelErr.message);
 
@@ -348,8 +411,21 @@ export async function deleteMyStore(userId: string): Promise<void> {
   if (storeDelErr) throw new Error(storeDelErr.message);
 
   // Revert role to customer if no other stores exist
-  const { data: remaining } = await supabase.from('stores').select('id').eq('user_id', userId);
-  if (!remaining || remaining.length === 0) {
-    await supabase.from('profiles').update({ role: 'customer' }).eq('id', userId);
+  const { data: remaining, error: remErr } = await supabase
+    .from('stores')
+    .select('id')
+    .eq('user_id', userId);
+  if (!remErr && (!remaining || remaining.length === 0)) {
+    const { error: roleErr } = await supabase
+      .from('profiles')
+      .update({ role: 'customer' })
+      .eq('id', userId);
+    if (roleErr) throw new Error(`Store deleted, but could not update account role: ${roleErr.message}`);
   }
+
+  // Best-effort recursive storage cleanup AFTER DB delete succeeds
+  await Promise.all([
+    removeStorageFolderRecursive('store-images', userId),
+    removeStorageFolderRecursive('product-images', userId),
+  ]);
 }

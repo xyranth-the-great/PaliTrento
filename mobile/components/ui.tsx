@@ -26,18 +26,20 @@ export function ScreenHeader({
   subtitle,
   right,
   onBack,
+  fallbackHref = '/(tabs)',
 }: {
   title: string;
   subtitle?: string;
   right?: React.ReactNode;
   onBack?: () => void;
+  fallbackHref?: string;
 }) {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   return (
     <View style={[ui.header, { paddingTop: insets.top + 8 }]}>
       <Pressable
-        onPress={onBack ?? (() => (router.canGoBack() ? router.back() : router.replace('/(tabs)')))}
+        onPress={onBack ?? (() => (router.canGoBack() ? router.back() : router.replace(fallbackHref as any)))}
         style={({ pressed }) => [ui.backBtn, pressed && { opacity: 0.7 }]}
         hitSlop={8}
         accessibilityLabel="Back"
@@ -303,7 +305,11 @@ export function EmptyState({
   const scale = useRef(new Animated.Value(reduceMotion ? 1 : 0.94)).current;
 
   useEffect(() => {
-    if (reduceMotion) return;
+    if (reduceMotion) {
+      opacity.setValue(1);
+      scale.setValue(1);
+      return;
+    }
     Animated.parallel([
       Animated.timing(opacity, {
         toValue: 1,

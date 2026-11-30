@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Modal,
   Platform,
   Pressable,
@@ -19,6 +18,8 @@ import { useRouter } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
+import { appAlert } from '../../lib/alert';
+import { useRequireRole } from '../../lib/guards';
 import { CATS, formatHours, isStoreOpen, PAY } from '../../lib/constants';
 import { formatPurok, Store } from '../../lib/data';
 import { getMyStore } from '../../lib/seller';
@@ -30,6 +31,7 @@ export default function SellerStandeeScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { session } = useAuth();
+  const { allowed, checking } = useRequireRole('business_owner');
   const userId = session?.user?.id;
 
   const [store, setStore] = useState<(Store & Record<string, any>) | null>(null);
@@ -41,18 +43,25 @@ export default function SellerStandeeScreen() {
   const [fullscreen, setFullscreen] = useState(false);
 
   useEffect(() => {
+    let active = true;
     (async () => {
-      if (!userId) {
-        setLoading(false);
+      if (!allowed || !userId) {
+        if (active) setLoading(false);
         return;
       }
-      const s = await getMyStore(userId);
-      setStore(s);
-      setLoading(false);
+      try {
+        const s = await getMyStore(userId);
+        if (active) setStore(s);
+      } finally {
+        if (active) setLoading(false);
+      }
     })();
-  }, [userId]);
+    return () => {
+      active = false;
+    };
+  }, [allowed, userId]);
 
-  if (loading) {
+  if (checking || loading) {
     return (
       <View style={[styles.screen, styles.center]}>
         <ActivityIndicator size="large" color={COLORS.primary} />
@@ -60,11 +69,13 @@ export default function SellerStandeeScreen() {
     );
   }
 
+  if (!allowed) return null;
+
   if (!store) {
     return (
       <View style={styles.screen}>
         <StatusBar style="dark" />
-        <ScreenHeader title="QR Standee" />
+        <ScreenHeader title="QR Standee" fallbackHref="/(tabs)/store" />
         <View style={{ padding: 16 }}>
           <EmptyState
             icon="qr-code-outline"
@@ -78,7 +89,7 @@ export default function SellerStandeeScreen() {
   }
 
   const storeUrl = `https://palitrento.online/business/?trn=${encodeURIComponent(store.trn_code)}`;
-  const webStandeeUrl = `https://palitrento.online/standee/?storeId=${encodeURIComponent(store.id)}`;
+  const webStandeeUrl = `https://palitrento.online/standee/?trn=${encodeURIComponent(store.trn_code)}`;
   const purok = formatPurok(store.purok);
   const rawParts = [store.landmark_reference, purok, store.barangay, 'Trento, Agusan del Sur']
     .map((x) => (x ? String(x).trim() : ''))
@@ -98,28 +109,52 @@ export default function SellerStandeeScreen() {
     .filter(Boolean)
     .join(', ');
   const isVerified = store.verification_status === 'VERIFIED' || store.approval_status === 'APPROVED';
+  const isPubliclyVisible = isVerified && !store.is_suspended && !store.marketplace_removed_at;
 
   const handleShare = async () => {
+    const shareText = `Shop at ${store.business_name} (${store.barangay}, Trento) on PaliTrento:\n${storeUrl}`;
     try {
+      if (Platform.OS === 'web' && typeof navigator !== 'undefined') {
+        if (typeof (navigator as any).share === 'function') {
+          await (navigator as any).share({
+            title: `${store.business_name} on PaliTrento`,
+            text: `Shop at ${store.business_name} (${store.barangay}, Trento) on PaliTrento`,
+            url: storeUrl,
+          });
+          return;
+        }
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(storeUrl);
+          appAlert('Link copied', 'Your store link has been copied to the clipboard.');
+          return;
+        }
+      }
       await Share.share({
         title: `${store.business_name} on PaliTrento`,
-        message: `Shop at ${store.business_name} (${store.barangay}, Trento) on PaliTrento:\n${storeUrl}`,
-        url: storeUrl,
+        message: shareText,
       });
     } catch (e: any) {
-      Alert.alert('Share failed', e?.message || 'Could not open share sheet.');
+      if (e?.name === 'AbortError') return;
+      appAlert('Share failed', e?.message || 'Could not open share sheet.');
     }
   };
 
   const handleOpenPrintablePdf = async () => {
+    if (!isPubliclyVisible) {
+      appAlert(
+        'Store not live yet',
+        'Your printable standee link opens once your store is approved and active on PaliTrento.'
+      );
+      return;
+    }
     try {
       if (Platform.OS === 'web' && typeof window !== 'undefined') {
-        window.open(webStandeeUrl, '_blank');
+        window.open(webStandeeUrl, '_blank', 'noopener,noreferrer');
       } else {
         await WebBrowser.openBrowserAsync(webStandeeUrl);
       }
     } catch (e: any) {
-      Alert.alert('Could not open PDF generator', e?.message || 'Try again later.');
+      appAlert('Could not open PDF generator', e?.message || 'Try again later.');
     }
   };
 
@@ -129,6 +164,7 @@ export default function SellerStandeeScreen() {
       <ScreenHeader
         title="Store QR Standee"
         subtitle="Counter QR & printable A5/A4 PDF"
+        fallbackHref="/(tabs)/store"
         right={
           <Pressable onPress={handleShare} style={styles.shareIconBtn} accessibilityLabel="Share store">
             <Ionicons name="share-social-outline" size={19} color={COLORS.primary} />
@@ -140,6 +176,14 @@ export default function SellerStandeeScreen() {
         showsVerticalScrollIndicator={false}
         contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 32, gap: 14 }}
       >
+        {!isPubliclyVisible && (
+          <View style={styles.warnBanner}>
+            <Ionicons name="alert-circle-outline" size={18} color={COLORS.warn} />
+            <Text style={styles.warnBannerText}>
+              Your store is not live in the public directory yet. Customers will only see your store page after approval.
+            </Text>
+          </View>
+        )}
         {/* Standee Preview Poster Card */}
         <View style={styles.poster}>
           <LinearGradient
@@ -237,16 +281,18 @@ export default function SellerStandeeScreen() {
       {/* Full-screen Customer Scan Kiosk Modal */}
       <Modal
         visible={fullscreen}
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setFullscreen(false)}
       >
+        <StatusBar style="light" />
         <LinearGradient
           colors={['#143520', '#1B4329', '#112B1A']}
           style={[styles.kioskScreen, { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 24 }]}
         >
           <Pressable
             onPress={() => setFullscreen(false)}
-            style={styles.kioskClose}
+            style={[styles.kioskClose, { top: insets.top + 12 }]}
             accessibilityLabel="Close full screen QR"
           >
             <Ionicons name="close" size={22} color={COLORS.white} />
@@ -258,11 +304,29 @@ export default function SellerStandeeScreen() {
             {CATS[store.trade_category] || store.trade_category} • {store.barangay}
           </Text>
 
+          {showBadges && (isVerified || store.srp_compliant || store.dti_registered || store.bmbe_registered) && (
+            <View style={styles.badgeWrap}>
+              {isVerified && <StatusPill label="Verified" tone="ok" />}
+              {store.dti_registered && <StatusPill label="DTI" tone="info" />}
+              {store.bmbe_registered && <StatusPill label="BMBE" tone="info" />}
+              {store.srp_compliant && <StatusPill label="Price Cap ✓" tone="ok" />}
+            </View>
+          )}
+
           <View style={styles.kioskQrBox}>
-            <QrCodeSvg value={storeUrl} size={250} color="#1B4329" />
+            <QrCodeSvg value={storeUrl} size={240} color="#1B4329" />
           </View>
 
           <Text style={styles.kioskPrompt}>Scan to browse prices & reserve for pickup</Text>
+          {showAddress && <Text style={styles.kioskDetail}>{addressLine}</Text>}
+          {showHours && (
+            <Text style={styles.kioskDetail}>
+              Hours: {formatHours(store)} • {isStoreOpen(store) ? 'Open' : 'Closed'}
+            </Text>
+          )}
+          {showPayments && (
+            <Text style={styles.kioskDetail}>Accepts: {payments || 'Cash'}</Text>
+          )}
           <Text style={styles.kioskTrn}>{store.trn_code}</Text>
         </LinearGradient>
       </Modal>
@@ -427,7 +491,30 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.bold,
     color: COLORS.white,
     textAlign: 'center',
-    marginTop: 12,
+    marginTop: 10,
+  },
+  kioskDetail: {
+    fontSize: 12,
+    fontFamily: FONTS.medium,
+    color: 'rgba(255,255,255,0.82)',
+    textAlign: 'center',
   },
   kioskTrn: { fontSize: 12, fontFamily: FONTS.semibold, color: 'rgba(255,255,255,0.68)' },
+  warnBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    padding: 12,
+    borderRadius: RADIUS.md,
+    backgroundColor: COLORS.warnBg,
+    borderWidth: 1,
+    borderColor: 'rgba(180,83,9,0.25)',
+  },
+  warnBannerText: {
+    flex: 1,
+    fontSize: 12,
+    fontFamily: FONTS.semibold,
+    color: COLORS.warn,
+    lineHeight: 17,
+  },
 });

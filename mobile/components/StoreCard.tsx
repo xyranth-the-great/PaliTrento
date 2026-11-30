@@ -3,7 +3,7 @@ import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import { CATS, isStoreOpen } from '../lib/constants';
-import { Store } from '../lib/data';
+import { formatPurok, Store } from '../lib/data';
 import { COLORS, FONTS, RADIUS } from '../lib/theme';
 import { PREMIUM_GEOMETRY, PremiumCardChip, PremiumCardRing } from './premium';
 
@@ -16,8 +16,7 @@ interface StoreCardProps {
 function StoreCardBase({ store, variant = 'carousel', onPress }: StoreCardProps) {
   const open = isStoreOpen(store);
   const categoryLabel = CATS[store.trade_category] || store.trade_category;
-  const purok =
-    store.purok && /^\d+$/.test(store.purok.trim()) ? `Purok ${store.purok.trim()}` : store.purok;
+  const purok = formatPurok(store.purok);
   const location = [store.barangay, purok].filter(Boolean).join(', ');
   const isPremium = Boolean(store.is_premium);
 
@@ -169,10 +168,7 @@ function StoreCardBase({ store, variant = 'carousel', onPress }: StoreCardProps)
   );
 }
 
-export const StoreCard = React.memo(
-  StoreCardBase,
-  (prev, next) => prev.store === next.store && prev.variant === next.variant
-);
+export const StoreCard = React.memo(StoreCardBase);
 
 const styles = StyleSheet.create({
   pressed: {

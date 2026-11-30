@@ -22,11 +22,11 @@ import { useAuth } from '../../context/AuthContext';
 import { useNotifications } from '../../context/NotificationContext';
 import { ChatMessage, OrderRecord } from '../../lib/data';
 import { supabase } from '../../lib/supabase';
-import { peso } from '../../lib/constants';
+import { peso, UNITS } from '../../lib/constants';
 import { LIST_PERF_PROPS } from '../../lib/perf';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
 import { FadeInView } from '../../components/FadeInView';
-import { StatusPill, Tone } from '../../components/ui';
+import { Button, EmptyState, StatusPill, Tone } from '../../components/ui';
 import {
   AnimatedMessageBubble,
   AnimatedSendButton,
@@ -79,6 +79,7 @@ function getOrderStatusMeta(status?: string | null): { label: string; tone: Tone
   if (s === 'READY' || s === 'READY_FOR_PICKUP') return { label: 'Ready for pickup', tone: 'ok' };
   if (s === 'COMPLETED' || s === 'PICKED_UP') return { label: 'Completed', tone: 'ok' };
   if (s === 'CANCELLED') return { label: 'Cancelled', tone: 'bad' };
+  if (s === 'EXPIRED') return { label: 'Expired', tone: 'bad' };
   return { label: status, tone: 'muted' };
 }
 
@@ -87,7 +88,7 @@ export default function ChatScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { session } = useAuth();
-  const { refreshUnreadCount } = useNotifications();
+  const { refreshUnreadCount, setActiveChatOrderId } = useNotifications();
 
   const listRef = useRef<FlatList<GroupedChatItem>>(null);
   const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
@@ -97,8 +98,10 @@ export default function ChatScreen() {
   const lastTypingSentRef = useRef(0);
   const stopTypingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const peerTypingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
 
   const [order, setOrder] = useState<OrderRecord | null>(null);
+  const [customerName, setCustomerName] = useState<string | null>(null);
   const [messages, setMessages] = useState<LocalChatMessage[]>([]);
   const [text, setText] = useState('');
   const [inputFocused, setInputFocused] = useState(false);
@@ -112,6 +115,22 @@ export default function ChatScreen() {
   const liveDotPulse = useRef(new Animated.Value(1)).current;
   const userId = session?.user?.id;
   const isSeller = Boolean(userId && order?.stores?.user_id === userId);
+  const safeBack = () => (router.canGoBack() ? router.back() : router.replace('/(tabs)/orders'));
+
+  const scheduleScrollToEnd = useCallback((delayMs: number) => {
+    const t = setTimeout(() => {
+      scrollTimersRef.current.delete(t);
+      listRef.current?.scrollToEnd({ animated: true });
+    }, delayMs);
+    scrollTimersRef.current.add(t);
+  }, []);
+
+  // Track active chat order in NotificationContext so toasts for OTHER orders still display
+  useEffect(() => {
+    const idStr = orderId ? String(orderId) : null;
+    setActiveChatOrderId(idStr);
+    return () => setActiveChatOrderId(null);
+  }, [orderId, setActiveChatOrderId]);
 
   const scrollToBottom = useCallback((animated = true) => {
     requestAnimationFrame(() => {
@@ -178,11 +197,11 @@ export default function ChatScreen() {
   useEffect(() => {
     const sub = Keyboard.addListener('keyboardDidShow', () => {
       if (isNearBottomRef.current) {
-        setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 60);
+        scheduleScrollToEnd(60);
       }
     });
     return () => sub.remove();
-  }, []);
+  }, [scheduleScrollToEnd]);
 
   // Load order + messages and wire Realtime INSERT, UPDATE (read receipts), and Typing broadcast
   useEffect(() => {
@@ -195,33 +214,54 @@ export default function ChatScreen() {
     initialScrolledRef.current = false;
 
     (async () => {
-      const [ordRes, msgRes] = await Promise.all([
-        supabase
-          .from('orders')
-          .select('*, products (name, unit, current_price), stores (business_name, trn_code, user_id)')
-          .eq('id', String(orderId))
-          .maybeSingle(),
-        supabase
-          .from('messages')
-          .select('*')
-          .eq('order_id', String(orderId))
-          .order('created_at', { ascending: true }),
-      ]);
-      if (!active) return;
+      try {
+        const [ordRes, msgRes] = await Promise.all([
+          supabase
+            .from('orders')
+            .select('*, products (name, unit, current_price), stores (business_name, trn_code, user_id)')
+            .eq('id', String(orderId))
+            .maybeSingle(),
+          supabase
+            .from('messages')
+            .select('*')
+            .eq('order_id', String(orderId))
+            .order('created_at', { ascending: true }),
+        ]);
+        if (!active) return;
 
-      const rows = ((msgRes.data as ChatMessage[]) || []).map((m, idx, arr) => ({
-        ...m,
-        _clientKey: m.id,
-        _status: (m.read_at ? 'read' : 'sent') as MessageDeliveryStatus,
-        // Gently animate only the latest few bubbles on initial load
-        _animate: idx >= Math.max(0, arr.length - 6),
-      }));
+        const fetchedOrder = (ordRes.data as OrderRecord) || null;
+        const rows = ((msgRes.data as ChatMessage[]) || []).map((m, idx, arr) => ({
+          ...m,
+          _clientKey: m.id,
+          _status: (m.read_at ? 'read' : 'sent') as MessageDeliveryStatus,
+          // Gently animate only the latest few bubbles on initial load
+          _animate: idx >= Math.max(0, arr.length - 6),
+        }));
 
-      setOrder((ordRes.data as OrderRecord) || null);
-      setMessages(rows);
-      setShowQuickReplies(rows.length === 0);
-      setLoading(false);
-      markUnreadRead();
+        setOrder(fetchedOrder);
+        setMessages(rows);
+        setShowQuickReplies(Boolean(fetchedOrder) && rows.length === 0);
+
+        if (fetchedOrder && fetchedOrder.stores?.user_id === userId) {
+          supabase
+            .rpc('get_order_customer_name', { p_order_id: String(orderId) })
+            .then(
+              ({ data }) => {
+                if (active && typeof data === 'string' && data.trim()) {
+                  setCustomerName(data.trim());
+                }
+              },
+              () => {}
+            );
+        }
+        if (fetchedOrder) {
+          markUnreadRead();
+        }
+      } catch {
+        if (active) setOrder(null);
+      } finally {
+        if (active) setLoading(false);
+      }
     })();
 
     const channel = supabase
@@ -230,6 +270,7 @@ export default function ChatScreen() {
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'messages', filter: `order_id=eq.${orderId}` },
         (payload) => {
+          if (!active) return;
           const incoming = payload.new as ChatMessage;
           const isOwn = incoming.sender_id === userId;
 
@@ -271,7 +312,7 @@ export default function ChatScreen() {
           }
 
           if (isNearBottomRef.current || isOwn) {
-            setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 50);
+            scheduleScrollToEnd(50);
           } else {
             setUnreadBelow((n) => n + 1);
             setShowScrollFab(true);
@@ -282,6 +323,7 @@ export default function ChatScreen() {
         'postgres_changes',
         { event: 'UPDATE', schema: 'public', table: 'messages', filter: `order_id=eq.${orderId}` },
         (payload) => {
+          if (!active) return;
           const updated = payload.new as ChatMessage;
           setMessages((prev) =>
             prev.map((m) =>
@@ -297,15 +339,18 @@ export default function ChatScreen() {
         }
       )
       .on('broadcast', { event: 'typing' }, (event) => {
+        if (!active) return;
         const p = event?.payload as { userId?: string; typing?: boolean } | undefined;
         if (!p || p.userId === userId) return;
         if (peerTypingTimerRef.current) clearTimeout(peerTypingTimerRef.current);
         if (p.typing) {
           setPeerTyping(true);
           if (isNearBottomRef.current) {
-            setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 70);
+            scheduleScrollToEnd(70);
           }
-          peerTypingTimerRef.current = setTimeout(() => setPeerTyping(false), 3800);
+          peerTypingTimerRef.current = setTimeout(() => {
+            if (active) setPeerTyping(false);
+          }, 3800);
         } else {
           setPeerTyping(false);
         }
@@ -322,9 +367,11 @@ export default function ChatScreen() {
       channelRef.current = null;
       if (stopTypingTimerRef.current) clearTimeout(stopTypingTimerRef.current);
       if (peerTypingTimerRef.current) clearTimeout(peerTypingTimerRef.current);
+      scrollTimersRef.current.forEach((t) => clearTimeout(t));
+      scrollTimersRef.current.clear();
       supabase.removeChannel(channel);
     };
-  }, [markUnreadRead, orderId, userId]);
+  }, [markUnreadRead, orderId, scheduleScrollToEnd, userId]);
 
   const handleChangeText = useCallback(
     (val: string) => {
@@ -374,39 +421,45 @@ export default function ChatScreen() {
         scrollToBottom(true);
       }
 
-      const { data, error } = await supabase
-        .from('messages')
-        .insert({ order_id: String(orderId), sender_id: userId, content })
-        .select()
-        .single();
+      try {
+        const { data, error } = await supabase
+          .from('messages')
+          .insert({ order_id: String(orderId), sender_id: userId, content })
+          .select()
+          .single();
 
-      if (error || !data) {
+        if (error || !data) {
+          setMessages((prev) =>
+            prev.map((m) => (m._clientKey === clientKey ? { ...m, _status: 'failed' } : m))
+          );
+          return;
+        }
+
+        const saved = data as ChatMessage;
+        setMessages((prev) => {
+          const alreadyHasSaved = prev.some(
+            (m) => m.id === saved.id && m._clientKey !== clientKey
+          );
+          if (alreadyHasSaved) {
+            // Realtime INSERT already added it separately; drop the duplicate optimistic stub
+            return prev.filter((m) => m._clientKey !== clientKey);
+          }
+          return prev.map((m) =>
+            m._clientKey === clientKey
+              ? {
+                  ...saved,
+                  _clientKey: clientKey,
+                  _status: saved.read_at ? 'read' : 'sent',
+                  _animate: false,
+                }
+              : m
+          );
+        });
+      } catch {
         setMessages((prev) =>
           prev.map((m) => (m._clientKey === clientKey ? { ...m, _status: 'failed' } : m))
         );
-        return;
       }
-
-      const saved = data as ChatMessage;
-      setMessages((prev) => {
-        const alreadyHasSaved = prev.some(
-          (m) => m.id === saved.id && m._clientKey !== clientKey
-        );
-        if (alreadyHasSaved) {
-          // Realtime INSERT already added it separately; drop the duplicate optimistic stub
-          return prev.filter((m) => m._clientKey !== clientKey);
-        }
-        return prev.map((m) =>
-          m._clientKey === clientKey
-            ? {
-                ...saved,
-                _clientKey: clientKey,
-                _status: saved.read_at ? 'read' : 'sent',
-                _animate: false,
-              }
-            : m
-        );
-      });
     },
     [broadcastTyping, orderId, scrollToBottom, userId]
   );
@@ -501,10 +554,22 @@ export default function ChatScreen() {
     [sendMessageContent, userId]
   );
 
+  const lockedUnitPrice = order
+    ? order.quantity > 0
+      ? Number(order.total_price || 0) / order.quantity
+      : Number(order.total_price || 0)
+    : 0;
+  const formattedUnit = order?.products?.unit
+    ? UNITS[order.products.unit] || order.products.unit
+    : 'pc';
+  const headerTitle = isSeller
+    ? customerName || 'Customer'
+    : order?.stores?.business_name || 'Order Chat';
+
   return (
     <KeyboardAvoidingView
       style={styles.screen}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <StatusBar style="light" />
 
@@ -516,7 +581,7 @@ export default function ChatScreen() {
         style={[styles.topBar, { paddingTop: insets.top + 8 }]}
       >
         <Pressable
-          onPress={() => router.back()}
+          onPress={safeBack}
           style={({ pressed }) => [styles.backBtn, pressed && { opacity: 0.72, transform: [{ scale: 0.92 }] }]}
           hitSlop={8}
         >
@@ -534,7 +599,7 @@ export default function ChatScreen() {
         <View style={{ flex: 1 }}>
           <View style={styles.titleRow}>
             <Text style={styles.title} numberOfLines={1}>
-              {order?.stores?.business_name || 'Order Chat'}
+              {headerTitle}
             </Text>
             {realtimeLive ? (
               <View style={styles.livePill}>
@@ -547,9 +612,7 @@ export default function ChatScreen() {
             {peerTyping
               ? 'Typing...'
               : order
-                ? `${order.products?.name || 'Order'} • ${order.quantity} × ${peso(
-                    order.products?.current_price || 0
-                  )}`
+                ? `${order.products?.name || 'Order'} • ${order.quantity} × ${peso(lockedUnitPrice)}`
                 : 'Direct order conversation'}
           </Text>
         </View>
@@ -564,11 +627,10 @@ export default function ChatScreen() {
             </View>
             <View style={{ flex: 1 }}>
               <Text style={styles.orderStripTitle} numberOfLines={1}>
-                {order.products?.name || 'Reserved Item'} ({order.quantity}{' '}
-                {order.products?.unit || 'pc'})
+                {order.products?.name || 'Reserved Item'} ({order.quantity} {formattedUnit})
               </Text>
               <Text style={styles.orderStripMeta} numberOfLines={1}>
-                Total {peso(order.total_price || (order.products?.current_price || 0) * order.quantity)}
+                Total {peso(order.total_price || lockedUnitPrice * order.quantity)}
                 {order.payment_method ? ` • ${order.payment_method}` : ''}
               </Text>
             </View>
@@ -581,6 +643,15 @@ export default function ChatScreen() {
       <View style={styles.bodyWrap}>
         {loading ? (
           <ChatLoadingSkeleton />
+        ) : !order ? (
+          <View style={{ flex: 1, justifyContent: 'center', padding: 20 }}>
+            <EmptyState
+              icon="chatbubbles-outline"
+              title="Conversation unavailable"
+              text="This order could not be found or you do not have access to it."
+              action={<Button title="Go back" onPress={safeBack} style={{ marginTop: 8 }} />}
+            />
+          </View>
         ) : (
           <FlatList
             ref={listRef}
@@ -595,7 +666,6 @@ export default function ChatScreen() {
             showsVerticalScrollIndicator={false}
             onScroll={handleScroll}
             scrollEventThrottle={16}
-            removeClippedSubviews={Platform.OS === 'android'}
             {...LIST_PERF_PROPS}
             onContentSizeChange={() => {
               if (!initialScrolledRef.current && groupedItems.length > 0) {
@@ -636,45 +706,49 @@ export default function ChatScreen() {
       </View>
 
       {/* Contextual Quick Replies */}
-      <QuickReplyBar
-        visible={showQuickReplies && !loading}
-        replies={quickReplies}
-        onSelect={(reply) => void sendMessageContent(reply)}
-      />
+      {order ? (
+        <QuickReplyBar
+          visible={showQuickReplies && !loading}
+          replies={quickReplies}
+          onSelect={(reply) => void sendMessageContent(reply)}
+        />
+      ) : null}
 
       {/* Polished Composer */}
-      <View style={[styles.composer, { paddingBottom: Math.max(insets.bottom, 10) }]}>
-        <Pressable
-          onPress={() => setShowQuickReplies((v) => !v)}
-          style={({ pressed }) => [
-            styles.quickToggleBtn,
-            showQuickReplies && styles.quickToggleBtnActive,
-            pressed && { opacity: 0.78, transform: [{ scale: 0.92 }] },
-          ]}
-          hitSlop={6}
-          accessibilityLabel="Toggle quick replies"
-        >
-          <Ionicons
-            name={showQuickReplies ? 'sparkles' : 'sparkles-outline'}
-            size={18}
-            color={showQuickReplies ? COLORS.primary : COLORS.muted}
+      {order ? (
+        <View style={[styles.composer, { paddingBottom: Math.max(insets.bottom, 10) }]}>
+          <Pressable
+            onPress={() => setShowQuickReplies((v) => !v)}
+            style={({ pressed }) => [
+              styles.quickToggleBtn,
+              showQuickReplies && styles.quickToggleBtnActive,
+              pressed && { opacity: 0.78, transform: [{ scale: 0.92 }] },
+            ]}
+            hitSlop={6}
+            accessibilityLabel="Toggle quick replies"
+          >
+            <Ionicons
+              name={showQuickReplies ? 'sparkles' : 'sparkles-outline'}
+              size={18}
+              color={showQuickReplies ? COLORS.primary : COLORS.muted}
+            />
+          </Pressable>
+
+          <TextInput
+            style={[styles.input, inputFocused && styles.inputFocused]}
+            value={text}
+            onChangeText={handleChangeText}
+            onFocus={() => setInputFocused(true)}
+            onBlur={() => setInputFocused(false)}
+            placeholder="Write a message..."
+            placeholderTextColor={COLORS.muted}
+            multiline
+            maxLength={1000}
           />
-        </Pressable>
 
-        <TextInput
-          style={[styles.input, inputFocused && styles.inputFocused]}
-          value={text}
-          onChangeText={handleChangeText}
-          onFocus={() => setInputFocused(true)}
-          onBlur={() => setInputFocused(false)}
-          placeholder="Write a message..."
-          placeholderTextColor={COLORS.muted}
-          multiline
-          maxLength={1000}
-        />
-
-        <AnimatedSendButton enabled={Boolean(text.trim())} onPress={handleSend} />
-      </View>
+          <AnimatedSendButton enabled={Boolean(text.trim())} onPress={handleSend} />
+        </View>
+      ) : null}
     </KeyboardAvoidingView>
   );
 }

@@ -1,7 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   FlatList,
   Modal,
   Pressable,
@@ -14,10 +13,11 @@ import {
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
 import { useNotifications } from '../context/NotificationContext';
+import { appAlert } from '../lib/alert';
 import { Button, Chip, EmptyState, ScreenHeader, StatusPill, Tone } from '../components/ui';
 import { SwipeTabContent } from '../components/SwipeTabContent';
 import { LIST_PERF_PROPS } from '../lib/perf';
@@ -54,7 +54,7 @@ export default function NotificationsScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { session, profile } = useAuth();
-  const { refreshUnreadCount } = useNotifications();
+  const { refreshUnreadCount, setUnreadCountDirect } = useNotifications();
 
   const userId = session?.user?.id || null;
   const isBusinessOwner = (profile?.role ?? session?.user?.user_metadata?.role) === 'business_owner';
@@ -78,17 +78,20 @@ export default function NotificationsScreen() {
     try {
       const data = await fetchAllNotifications(userId, isBusinessOwner);
       setItems(data);
+      setUnreadCountDirect(data.filter((n) => !n.isRead).length);
     } catch {
       // keep existing items on transient error
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [isBusinessOwner, userId]);
+  }, [isBusinessOwner, setUnreadCountDirect, userId]);
 
-  useEffect(() => {
-    loadNotifications();
-  }, [loadNotifications]);
+  useFocusEffect(
+    useCallback(() => {
+      loadNotifications();
+    }, [loadNotifications])
+  );
 
   const unreadTotal = useMemo(() => items.filter((n) => !n.isRead).length, [items]);
 
@@ -125,6 +128,12 @@ export default function NotificationsScreen() {
     if (!userId) return;
 
     if (item.type === 'message' && item.order_id) {
+      // Optimistically mark messages for this order as read in local inbox state
+      setItems((prev) =>
+        prev.map((x) =>
+          x.type === 'message' && x.order_id === item.order_id ? { ...x, isRead: true } : x
+        )
+      );
       router.push({ pathname: '/chat/[orderId]', params: { orderId: item.order_id } });
       return;
     }
@@ -178,7 +187,7 @@ export default function NotificationsScreen() {
     setItems((prev) => prev.filter((x) => !(x.id === item.id && x.type === item.type)));
     const { error } = await dismissNotifications(userId, [{ type: item.type, id: item.id }]);
     if (error) {
-      Alert.alert('Could not dismiss', error.message);
+      appAlert('Could not dismiss', error.message);
       loadNotifications();
     } else {
       refreshUnreadCount();
@@ -189,9 +198,16 @@ export default function NotificationsScreen() {
     if (!userId || unreadTotal === 0 || busyAction) return;
     setBusyAction(true);
     try {
-      await markAllNotificationsRead(userId, isBusinessOwner);
-      setItems((prev) => prev.map((x) => ({ ...x, isRead: true })));
-      await refreshUnreadCount();
+      const { error } = await markAllNotificationsRead(userId, isBusinessOwner);
+      if (error) {
+        appAlert('Could not mark all read', error.message);
+        await loadNotifications();
+      } else {
+        setItems((prev) => prev.map((x) => ({ ...x, isRead: true })));
+        setUnreadCountDirect(0);
+      }
+    } catch (e: any) {
+      appAlert('Could not mark all read', e?.message || 'Please try again.');
     } finally {
       setBusyAction(false);
     }
@@ -199,7 +215,7 @@ export default function NotificationsScreen() {
 
   const handleClearAll = () => {
     if (!userId || items.length === 0 || busyAction) return;
-    Alert.alert(
+    appAlert(
       'Clear all notifications?',
       `Dismiss all ${items.length} notifications from your inbox? This will not delete your orders, messages, or advisories.`,
       [
@@ -215,10 +231,10 @@ export default function NotificationsScreen() {
                 items.map((n) => ({ type: n.type, id: n.id }))
               );
               if (error) {
-                Alert.alert('Could not clear', error.message);
+                appAlert('Could not clear', error.message);
               } else {
                 setItems([]);
-                await refreshUnreadCount();
+                setUnreadCountDirect(0);
               }
             } finally {
               setBusyAction(false);
@@ -351,7 +367,6 @@ export default function NotificationsScreen() {
               onRefresh={() => {
                 setRefreshing(true);
                 loadNotifications();
-                refreshUnreadCount();
               }}
               colors={[COLORS.primary]}
             />
@@ -431,6 +446,7 @@ export default function NotificationsScreen() {
       <Modal
         visible={Boolean(selectedAdvisory)}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setSelectedAdvisory(null)}
       >

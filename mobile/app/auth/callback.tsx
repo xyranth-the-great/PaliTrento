@@ -24,11 +24,11 @@ export default function AuthCallbackRoute() {
     error?: string | string[];
     error_description?: string | string[];
   }>();
-  const { session, needsRoleChoice, handleOAuthCallbackUrl, handleOAuthParams } = useAuth();
+  const { session, profileLoaded, needsRoleChoice, handleOAuthCallbackUrl, handleOAuthParams } = useAuth();
   const incomingUrl = Linking.useURL();
 
   useEffect(() => {
-    if (session) {
+    if (session && profileLoaded) {
       router.replace(needsRoleChoice ? '/choose-role' : '/(tabs)');
       return;
     }
@@ -101,6 +101,7 @@ export default function AuthCallbackRoute() {
     params.error,
     params.error_description,
     params.refresh_token,
+    profileLoaded,
     router,
     session,
   ]);

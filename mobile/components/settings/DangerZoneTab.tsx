@@ -1,6 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  Alert,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -13,6 +12,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { appAlert } from '../../lib/alert';
 import { deleteMyAccount, deleteMyStore } from '../../lib/settings';
 import { Button, SectionLabel } from '../ui';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
@@ -30,6 +30,14 @@ export function DangerZoneTab({ userId, role, onRefreshProfile }: Props) {
   const router = useRouter();
   const isAdmin = role === 'admin';
   const isBusinessOwner = role === 'business_owner';
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [ackAccount, setAckAccount] = useState(false);
   const [ackStore, setAckStore] = useState(false);
@@ -46,44 +54,50 @@ export function DangerZoneTab({ userId, role, onRefreshProfile }: Props) {
   };
 
   const handleConfirm = async () => {
-    if (!confirmKind || !phraseMatches) return;
+    if (!confirmKind || !phraseMatches || busy) return;
 
     if (confirmKind === 'account') {
       if (isAdmin) {
-        Alert.alert('Restricted', 'Admin accounts cannot be deleted from Settings.');
+        appAlert('Restricted', 'Admin accounts cannot be deleted from Settings.');
         return;
       }
       setBusy(true);
       try {
-        await deleteMyAccount();
-        setConfirmKind(null);
-        Alert.alert('Account deleted', 'Your account and associated data have been permanently deleted.');
+        await deleteMyAccount(() => {
+          if (mountedRef.current) setConfirmKind(null);
+        });
+        appAlert('Account deleted', 'Your account and associated data have been permanently deleted.');
         router.replace('/(auth)/login');
       } catch (e: any) {
-        Alert.alert('Deletion failed', e?.message || 'Could not delete your account.');
+        appAlert('Deletion failed', e?.message || 'Could not delete your account.');
       } finally {
-        setBusy(false);
+        if (mountedRef.current) setBusy(false);
       }
       return;
     }
 
     if (confirmKind === 'store') {
       if (isAdmin || !userId) {
-        Alert.alert('Restricted', 'Admin accounts cannot delete stores from Settings.');
+        appAlert('Restricted', 'Admin accounts cannot delete stores from Settings.');
         return;
       }
       setBusy(true);
       try {
         await deleteMyStore(userId);
         await onRefreshProfile();
-        setConfirmKind(null);
-        setAckStore(false);
-        Alert.alert('Store deleted', 'Your store listing and products have been permanently removed.');
+        if (mountedRef.current) {
+          setConfirmKind(null);
+          setAckStore(false);
+        }
+        appAlert(
+          'Store deleted',
+          'Your store listing, products, and related store history have been permanently removed.'
+        );
         router.replace('/(tabs)/account');
       } catch (e: any) {
-        Alert.alert('Deletion failed', e?.message || 'Could not delete your store.');
+        appAlert('Deletion failed', e?.message || 'Could not delete your store.');
       } finally {
-        setBusy(false);
+        if (mountedRef.current) setBusy(false);
       }
     }
   };
@@ -138,7 +152,7 @@ export function DangerZoneTab({ userId, role, onRefreshProfile }: Props) {
         <View style={[styles.section, styles.sectionLast]}>
           <Text style={styles.blockTitle}>Delete Store (Business Owners Only)</Text>
           <Text style={styles.blockText}>
-            Permanently deletes your store listing and all products. Existing order and chat history for buyers will remain.
+            Permanently deletes your store listing, all products, and associated store order and chat history. Any active reservations must be completed or cancelled first.
           </Text>
 
           {isAdmin ? (
@@ -178,6 +192,7 @@ export function DangerZoneTab({ userId, role, onRefreshProfile }: Props) {
       <Modal
         visible={Boolean(confirmKind)}
         transparent
+        statusBarTranslucent
         animationType="slide"
         onRequestClose={() => {
           if (!busy) setConfirmKind(null);
@@ -185,7 +200,7 @@ export function DangerZoneTab({ userId, role, onRefreshProfile }: Props) {
       >
         <KeyboardAvoidingView
           style={{ flex: 1, justifyContent: 'flex-end' }}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         >
           <Pressable
             style={styles.backdrop}
@@ -200,7 +215,7 @@ export function DangerZoneTab({ userId, role, onRefreshProfile }: Props) {
             </Text>
             <Text style={styles.sheetSub}>
               {confirmKind === 'store'
-                ? 'This will permanently delete your store and all of its products. Type DELETE STORE below to continue.'
+                ? 'This will permanently delete your store, all products, and associated store orders and chats. Type DELETE STORE below to continue.'
                 : 'FINAL WARNING: This will permanently delete your account and ALL associated data. Type DELETE below to continue.'}
             </Text>
 

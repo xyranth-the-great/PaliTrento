@@ -1,3 +1,4 @@
+import { Image, Platform } from 'react-native';
 import { supabase } from './supabase';
 import { Product, Store } from './data';
 
@@ -142,7 +143,13 @@ export function storeStatusInfo(store: Store & Record<string, any>): {
 // Seller queries
 // ---------------------------------------------------------------------------
 export async function getMyStore(userId: string): Promise<(Store & Record<string, any>) | null> {
-  const { data, error } = await supabase.from('stores').select('*').eq('user_id', userId).maybeSingle();
+  const { data, error } = await supabase
+    .from('stores')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
   if (error) {
     console.warn('getMyStore error:', error.message);
     return null;
@@ -163,6 +170,23 @@ export async function getStoreProducts(storeId: string): Promise<Product[]> {
   return (data || []) as Product[];
 }
 
+export async function getProductByIdForStore(
+  storeId: string,
+  productId: string
+): Promise<Product | null> {
+  const { data, error } = await supabase
+    .from('products')
+    .select('*')
+    .eq('store_id', storeId)
+    .eq('id', productId)
+    .maybeSingle();
+  if (error) {
+    console.warn('getProductByIdForStore error:', error.message);
+    return null;
+  }
+  return (data as Product) || null;
+}
+
 export async function getStoreOrders(storeId: string): Promise<SellerOrder[]> {
   const { data: orders, error } = await supabase
     .from('orders')
@@ -174,13 +198,57 @@ export async function getStoreOrders(storeId: string): Promise<SellerOrder[]> {
     return [];
   }
 
-  const buyerIds = [...new Set((orders || []).map((o: any) => o.buyer_id).filter(Boolean))];
-  let names: Record<string, string> = {};
-  if (buyerIds.length) {
-    const { data: profiles } = await supabase.from('profiles').select('id, full_name').in('id', buyerIds);
-    names = Object.fromEntries((profiles || []).map((p: any) => [p.id, p.full_name]));
+  const rows = (orders || []) as any[];
+  const names: Record<string, string> = {};
+
+  if (rows.length > 0) {
+    // 1. Prefer batch SECURITY DEFINER RPC when deployed
+    let batchResolved = false;
+    try {
+      const { data: batchRows, error: batchErr } = await supabase.rpc(
+        'get_store_order_customer_names',
+        { p_store_id: storeId }
+      );
+      if (!batchErr && Array.isArray(batchRows)) {
+        for (const r of batchRows as { buyer_id?: string; full_name?: string }[]) {
+          if (r?.buyer_id && r?.full_name) names[r.buyer_id] = r.full_name;
+        }
+        batchResolved = true;
+      }
+    } catch {
+      // Fallback below
+    }
+
+    // 2. Fallback: existing SECURITY DEFINER get_order_customer_name once per unique buyer
+    if (!batchResolved) {
+      const sampleOrderByBuyer = new Map<string, string>();
+      for (const o of rows) {
+        if (o.buyer_id && !sampleOrderByBuyer.has(o.buyer_id)) {
+          sampleOrderByBuyer.set(o.buyer_id, o.id);
+        }
+      }
+      const pairs = [...sampleOrderByBuyer.entries()];
+      for (let i = 0; i < pairs.length; i += 8) {
+        const chunk = pairs.slice(i, i + 8);
+        await Promise.all(
+          chunk.map(async ([buyerId, orderId]) => {
+            try {
+              const { data: fullName } = await supabase.rpc('get_order_customer_name', {
+                p_order_id: orderId,
+              });
+              if (typeof fullName === 'string' && fullName.trim()) {
+                names[buyerId] = fullName.trim();
+              }
+            } catch {
+              // Ignore per-buyer lookup failure
+            }
+          })
+        );
+      }
+    }
   }
-  return (orders || []).map((o: any) => ({ ...o, buyer_name: names[o.buyer_id] || null }));
+
+  return rows.map((o: any) => ({ ...o, buyer_name: names[o.buyer_id] || null }));
 }
 
 export function computeStats(products: Product[], orders: SellerOrder[]): SellerStats {
@@ -387,8 +455,10 @@ export function computeDetailedAnalytics(
   for (const o of orders) {
     statusCounts[o.status] = (statusCounts[o.status] || 0) + 1;
     const price = Number(o.total_price || 0);
-    if (o.payment_method === 'GCASH') paymentCounts.GCASH += 1;
-    else paymentCounts.CASH += 1;
+    if (o.status !== 'CANCELLED' && o.status !== 'EXPIRED') {
+      if (o.payment_method === 'GCASH') paymentCounts.GCASH += 1;
+      else if (o.payment_method === 'CASH') paymentCounts.CASH += 1;
+    }
 
     if (o.status === 'COMPLETED') {
       completedRevenue += price;
@@ -468,8 +538,9 @@ export async function uploadUserAvatar(
   previousAvatarUrl?: string | null
 ): Promise<string> {
   const small = await compressToWebp(uri, 256);
-  const path = `${userId}/avatar-${Date.now()}.webp`;
-  const publicUrl = await uploadFile(AVATARS_BUCKET, path, small.uri, 'image/webp');
+  const ext = small.contentType === 'image/webp' ? 'webp' : 'jpg';
+  const path = `${userId}/avatar-${Date.now()}-${randomId()}.${ext}`;
+  const publicUrl = await uploadFile(AVATARS_BUCKET, path, small.uri, small.contentType);
 
   const { error } = await supabase
     .from('profiles')
@@ -517,21 +588,69 @@ function randomId(len = 8) {
   return Math.random().toString(36).slice(2, 2 + len).padEnd(len, '0');
 }
 
-async function compressToWebp(uri: string, maxSize: number): Promise<{ uri: string }> {
-  const ImageManipulator = await import('expo-image-manipulator');
-  const ctx = ImageManipulator.ImageManipulator.manipulate(uri);
-  ctx.resize({ width: maxSize });
-  const rendered = await ctx.renderAsync();
-  const saved = await rendered.saveAsync({
-    compress: 0.85,
-    format: ImageManipulator.SaveFormat.WEBP,
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+function getImageWidth(uri: string): Promise<number | null> {
+  return new Promise((resolve) => {
+    try {
+      Image.getSize(
+        uri,
+        (width) => resolve(width),
+        () => resolve(null)
+      );
+    } catch {
+      resolve(null);
+    }
   });
-  return { uri: saved.uri };
+}
+
+async function compressToWebp(uri: string, maxSize: number): Promise<{ uri: string; contentType: string }> {
+  let ctx: any = null;
+  let rendered: any = null;
+  try {
+    const ImageManipulator = await import('expo-image-manipulator');
+    const sourceWidth = await getImageWidth(uri);
+    ctx = ImageManipulator.ImageManipulator.manipulate(uri);
+    if (sourceWidth == null || sourceWidth > maxSize) {
+      ctx.resize({ width: maxSize });
+    }
+    rendered = await ctx.renderAsync();
+    const saved = await rendered.saveAsync({
+      compress: 0.85,
+      format: ImageManipulator.SaveFormat.WEBP,
+    });
+    return { uri: saved.uri, contentType: 'image/webp' };
+  } catch (e) {
+    if (Platform.OS === 'web') {
+      return { uri, contentType: 'image/jpeg' };
+    }
+    throw e;
+  } finally {
+    try {
+      rendered?.release?.();
+    } catch {
+      // ignore
+    }
+    try {
+      ctx?.release?.();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 async function uploadFile(bucket: string, path: string, uri: string, contentType: string): Promise<string> {
   const res = await fetch(uri);
+  if (!res.ok) {
+    throw new Error(`Could not read selected image (${res.status}).`);
+  }
   const body = await res.arrayBuffer();
+  if (body.byteLength === 0) {
+    throw new Error('Selected image file is empty.');
+  }
+  if (body.byteLength > MAX_IMAGE_BYTES) {
+    throw new Error('Image is larger than the 5 MB limit. Choose a smaller photo.');
+  }
   const { error } = await supabase.storage.from(bucket).upload(path, body, { contentType, upsert: false });
   if (error) throw error;
   return supabase.storage.from(bucket).getPublicUrl(path).data.publicUrl;
@@ -541,8 +660,9 @@ export async function uploadProductImages(userId: string, productId: string, uri
   const urls: string[] = [];
   for (const uri of uris.slice(0, 3)) {
     const small = await compressToWebp(uri, 800);
-    const path = `${userId}/products/${productId}/${Date.now()}-${randomId()}.webp`;
-    urls.push(await uploadFile(PRODUCT_BUCKET, path, small.uri, 'image/webp'));
+    const ext = small.contentType === 'image/webp' ? 'webp' : 'jpg';
+    const path = `${userId}/products/${productId}/${Date.now()}-${randomId()}.${ext}`;
+    urls.push(await uploadFile(PRODUCT_BUCKET, path, small.uri, small.contentType));
   }
   return urls;
 }
@@ -559,8 +679,9 @@ export async function deleteProductImages(urls: string[]) {
 
 export async function uploadStoreImage(userId: string, uri: string, folder: string): Promise<string> {
   const small = await compressToWebp(uri, 1400);
-  const path = `${userId}/${folder}/${Date.now()}.webp`;
-  return uploadFile(STORE_BUCKET, path, small.uri, 'image/webp');
+  const ext = small.contentType === 'image/webp' ? 'webp' : 'jpg';
+  const path = `${userId}/${folder}/${Date.now()}-${randomId()}.${ext}`;
+  return uploadFile(STORE_BUCKET, path, small.uri, small.contentType);
 }
 
 // ---------------------------------------------------------------------------
@@ -590,24 +711,37 @@ export async function createProduct(
     .single();
   if (error) throw error;
 
+  let uploadedUrls: string[] = [];
   try {
-    const urls = await uploadProductImages(userId, created.id, imageUris);
+    uploadedUrls = await uploadProductImages(userId, created.id, imageUris);
     const { error: imgErr } = await supabase
       .from('products')
-      .update({ image_urls: urls, image_url: urls[0] || null })
+      .update({ image_urls: uploadedUrls, image_url: uploadedUrls[0] || null })
       .eq('id', created.id)
       .eq('store_id', storeId);
     if (imgErr) {
-      await deleteProductImages(urls);
       throw imgErr;
     }
   } catch (e) {
-    await supabase.from('products').delete().eq('id', created.id).eq('store_id', storeId);
+    if (uploadedUrls.length > 0) {
+      await deleteProductImages(uploadedUrls).catch(() => {});
+    }
+    try {
+      await supabase.from('products').delete().eq('id', created.id).eq('store_id', storeId);
+    } catch {
+      // Preserve original error
+    }
     throw e;
   }
 
   try {
-    await supabase.rpc('record_product_listing', { p_user_id: userId, p_is_paid: isPaidListing });
+    const { error: recErr } = await supabase.rpc('record_product_listing', {
+      p_user_id: userId,
+      p_is_paid: isPaidListing,
+    });
+    if (recErr) {
+      console.warn('record_product_listing error:', recErr.message);
+    }
   } catch (e) {
     console.warn('record_product_listing failed:', e);
   }
@@ -628,8 +762,9 @@ export async function updateProduct(
         ? [product.image_url]
         : [];
   let urls = [...keptUrls];
+  let uploaded: string[] = [];
   if (newUris.length) {
-    const uploaded = await uploadProductImages(userId, product.id, newUris);
+    uploaded = await uploadProductImages(userId, product.id, newUris);
     urls = [...keptUrls, ...uploaded].slice(0, 3);
   }
   const { error } = await supabase
@@ -637,9 +772,16 @@ export async function updateProduct(
     .update({ ...input, image_urls: urls, image_url: urls[0] || null })
     .eq('id', product.id)
     .eq('store_id', storeId);
-  if (error) throw error;
+  if (error) {
+    if (uploaded.length) {
+      await deleteProductImages(uploaded).catch(() => {});
+    }
+    throw error;
+  }
   const removed = original.filter((u) => !urls.includes(u));
-  if (removed.length) await deleteProductImages(removed);
+  if (removed.length) {
+    await deleteProductImages(removed).catch(() => {});
+  }
 }
 
 export async function deleteProduct(product: Product) {
@@ -651,7 +793,9 @@ export async function deleteProduct(product: Product) {
       : product.image_url
         ? [product.image_url]
         : [];
-  if (urls.length) await deleteProductImages(urls);
+  if (urls.length) {
+    await deleteProductImages(urls).catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -666,28 +810,52 @@ export async function saveStore(
   userId: string,
   existing: (Store & Record<string, any>) | null,
   data: Record<string, any>
-) {
-  const isApprovedUpdate = !!existing && canManageProducts(existing);
+): Promise<{ isApprovedUpdate: boolean; approvalStatus: string }> {
+  if (existing) {
+    // Omit admin-owned review/compliance fields so prevent_owner_store_review_changes_trigger
+    // never rejects owner updates (trigger itself resets status to PENDING if a permit image changes).
+    const {
+      verification_status: _v,
+      approval_status: _a,
+      srp_compliant: _s,
+      dti_registered: _d,
+      bmbe_registered: _b,
+      trn_code: _t,
+      user_id: _u,
+      ...ownerEditable
+    } = data;
+
+    const { data: updated, error } = await supabase
+      .from('stores')
+      .update(ownerEditable)
+      .eq('id', existing.id)
+      .eq('user_id', userId)
+      .select('id, approval_status, verification_status')
+      .maybeSingle();
+    if (error) throw error;
+    if (!updated) throw new Error('Store record could not be updated. Please try again.');
+    const stillApproved =
+      updated.approval_status === 'APPROVED' || updated.verification_status === 'VERIFIED';
+    return {
+      isApprovedUpdate: stillApproved,
+      approvalStatus: String(updated.approval_status || (stillApproved ? 'APPROVED' : 'PENDING')),
+    };
+  }
+
   const payload: Record<string, any> = {
     ...data,
-    trn_code: existing?.trn_code || createTrnCode(),
+    trn_code: createTrnCode(),
     user_id: userId,
-    verification_status: isApprovedUpdate ? 'VERIFIED' : 'PENDING',
-    srp_compliant: isApprovedUpdate ? existing!.srp_compliant : false,
-    dti_registered: isApprovedUpdate ? existing!.dti_registered : false,
-    bmbe_registered: isApprovedUpdate ? existing!.bmbe_registered : false,
+    verification_status: 'PENDING',
+    srp_compliant: false,
+    dti_registered: false,
+    bmbe_registered: false,
   };
-
-  if (existing) {
-    const { error } = await supabase.from('stores').update(payload).eq('id', existing.id);
-    if (error) throw error;
-    return { isApprovedUpdate };
-  }
 
   let lastError: any = null;
   for (let attempt = 0; attempt < 5; attempt++) {
     const { error } = await supabase.from('stores').insert(payload);
-    if (!error) return { isApprovedUpdate: false };
+    if (!error) return { isApprovedUpdate: false, approvalStatus: 'PENDING' };
     lastError = error;
     if (error.code !== '23505') break;
     payload.trn_code = createTrnCode();
@@ -706,10 +874,7 @@ export function adminStatus(s: Record<string, any>): { label: string; tone: 'ok'
 }
 export async function adminGetStores(): Promise<(Store & Record<string, any>)[]> {
   const { data, error } = await supabase.from('stores').select('*').order('created_at', { ascending: false });
-  if (error) {
-    console.warn('adminGetStores error:', error.message);
-    return [];
-  }
+  if (error) throw new Error(error.message);
   return data || [];
 }
 
@@ -740,12 +905,24 @@ export async function adminApproveStore(storeId: string, notes: string | null) {
   if (error) throw error;
 }
 
-export async function adminSetStoreStatus(storeId: string, approvalStatus: 'PENDING' | 'REJECTED', notes: string) {
-  const { error } = await supabase
+export async function adminSetStoreStatus(
+  storeId: string,
+  approvalStatus: 'PENDING' | 'REJECTED',
+  notes: string
+) {
+  const { data, error } = await supabase
     .from('stores')
-    .update({ approval_status: approvalStatus, admin_notes: notes, updated_at: new Date().toISOString() })
-    .eq('id', storeId);
+    .update({
+      approval_status: approvalStatus,
+      verification_status: approvalStatus === 'REJECTED' ? 'REJECTED' : 'PENDING',
+      admin_notes: notes,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', storeId)
+    .select('id')
+    .maybeSingle();
   if (error) throw error;
+  if (!data) throw new Error('Could not update store status. Check admin permissions.');
 }
 
 export interface AdvisoryInput {
@@ -775,10 +952,13 @@ export async function adminSendAdvisory(input: AdvisoryInput) {
 }
 
 export async function adminGetAdvisories(limit = 20) {
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from('advisories')
     .select('*')
+    .is('recipient_id', null)
+    .eq('admin_only', false)
     .order('created_at', { ascending: false })
     .limit(limit);
+  if (error) throw new Error(error.message);
   return data || [];
 }

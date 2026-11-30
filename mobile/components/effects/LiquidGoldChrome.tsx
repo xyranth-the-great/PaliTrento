@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
+import { useMotionAllowed } from '../../lib/motionPolicy';
 import { FONTS, RADIUS } from '../../lib/theme';
 import { GOLD_CHROME } from './showcaseConfig';
 
@@ -34,11 +35,18 @@ export function LiquidGoldSurface({
   contentStyle,
   showShine = false,
 }: LiquidGoldSurfaceProps) {
+  const motionAllowed = useMotionAllowed();
   const waveA = useRef(new Animated.Value(0)).current;
   const waveB = useRef(new Animated.Value(0)).current;
   const shineAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
+    if (!motionAllowed) {
+      waveA.setValue(0.5);
+      waveB.setValue(0.5);
+      shineAnim.setValue(0);
+      return;
+    }
     const loopA = Animated.loop(
       Animated.sequence([
         Animated.timing(waveA, {
@@ -102,7 +110,7 @@ export function LiquidGoldSurface({
       loopB.stop();
       loopShine?.stop();
     };
-  }, [shineAnim, showShine, waveA, waveB]);
+  }, [motionAllowed, shineAnim, showShine, waveA, waveB]);
 
   const txA = waveA.interpolate({ inputRange: [0, 1], outputRange: [-42, 42] });
   const tyA = waveA.interpolate({ inputRange: [0, 1], outputRange: [-18, 18] });
@@ -232,11 +240,17 @@ export function PremiumGoldFrame({
   innerStyle,
   glowIntensity = 'normal',
 }: PremiumGoldFrameProps) {
+  const motionAllowed = useMotionAllowed();
   const spin = useRef(new Animated.Value(0)).current;
   const glow = useRef(new Animated.Value(0)).current;
   const [box, setBox] = useState({ w: 240, h: 240 });
 
   useEffect(() => {
+    if (!motionAllowed) {
+      spin.setValue(0);
+      glow.setValue(0.35);
+      return;
+    }
     const spinLoop = Animated.loop(
       Animated.timing(spin, {
         toValue: 1,
@@ -267,7 +281,7 @@ export function PremiumGoldFrame({
       spinLoop.stop();
       glowLoop.stop();
     };
-  }, [glow, spin]);
+  }, [glow, motionAllowed, spin]);
 
   const onLayout = (e: LayoutChangeEvent) => {
     const { width, height } = e.nativeEvent.layout;
@@ -374,9 +388,14 @@ export function PremiumChromePill({
   size = 'sm',
   style,
 }: PremiumChromePillProps) {
+  const motionAllowed = useMotionAllowed();
   const sheen = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
+    if (!motionAllowed) {
+      sheen.setValue(0);
+      return;
+    }
     const loop = Animated.loop(
       Animated.sequence([
         Animated.timing(sheen, {
@@ -395,7 +414,7 @@ export function PremiumChromePill({
     );
     loop.start();
     return () => loop.stop();
-  }, [sheen]);
+  }, [motionAllowed, sheen]);
 
   const tx = sheen.interpolate({ inputRange: [0, 1], outputRange: [-48, 128] });
 
@@ -466,9 +485,14 @@ export function PremiumUpgradeButton({
   style,
   disabled,
 }: PremiumUpgradeButtonProps) {
+  const motionAllowed = useMotionAllowed();
   const pulse = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
+    if (!motionAllowed) {
+      pulse.setValue(0.4);
+      return;
+    }
     const loop = Animated.loop(
       Animated.sequence([
         Animated.timing(pulse, {
@@ -487,7 +511,7 @@ export function PremiumUpgradeButton({
     );
     loop.start();
     return () => loop.stop();
-  }, [pulse]);
+  }, [motionAllowed, pulse]);
 
   const glowOpacity = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.35, 0.8] });
 

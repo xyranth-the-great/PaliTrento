@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { appAlert } from '../../lib/alert';
 import { PASSWORD_RULES, passwordStrength } from '../../lib/account';
 import { supabase } from '../../lib/supabase';
 import { Button, Card, SectionLabel } from '../ui';
@@ -16,6 +17,15 @@ export function SecurityTab({ user }: Props) {
     Boolean(isGoogle && user?.user_metadata?.password_setup_completed !== true)
   );
 
+  useEffect(() => {
+    setSetupRequired(
+      Boolean(
+        user?.app_metadata?.provider === 'google' &&
+          user?.user_metadata?.password_setup_completed !== true
+      )
+    );
+  }, [user?.id, user?.app_metadata?.provider, user?.user_metadata?.password_setup_completed]);
+
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -29,16 +39,17 @@ export function SecurityTab({ user }: Props) {
     pwCheck.passed <= 2 ? COLORS.bad : pwCheck.passed <= 4 ? COLORS.warn : COLORS.ok;
 
   const handleUpdate = async () => {
+    if (saving) return;
     if ((!setupRequired && !currentPassword) || !newPassword || !confirmPassword) {
-      Alert.alert('Missing fields', 'Please fill in all password fields.');
+      appAlert('Missing fields', 'Please fill in all password fields.');
       return;
     }
     if (newPassword !== confirmPassword) {
-      Alert.alert('Mismatch', 'New passwords do not match.');
+      appAlert('Mismatch', 'New passwords do not match.');
       return;
     }
     if (!pwCheck.valid) {
-      Alert.alert('Weak password', 'Please satisfy all 5 password requirements below.');
+      appAlert('Weak password', 'Please satisfy all 5 password requirements below.');
       return;
     }
 
@@ -52,7 +63,11 @@ export function SecurityTab({ user }: Props) {
           password: currentPassword,
         });
         if (verifyErr) {
-          throw new Error('Current password is incorrect.');
+          const msg = String(verifyErr.message || '').toLowerCase();
+          if (msg.includes('invalid login') || msg.includes('invalid credentials')) {
+            throw new Error('Current password is incorrect.');
+          }
+          throw new Error(verifyErr.message || 'Could not verify current password.');
         }
       }
 
@@ -72,14 +87,14 @@ export function SecurityTab({ user }: Props) {
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      Alert.alert(
+      appAlert(
         wasSetup ? 'Password set' : 'Password updated',
         wasSetup
           ? 'You can now sign in with Google or with your email and password.'
           : 'Your password has been changed successfully.'
       );
     } catch (e: any) {
-      Alert.alert('Could not update password', e?.message || 'Please try again.');
+      appAlert('Could not update password', e?.message || 'Please try again.');
     } finally {
       setSaving(false);
     }

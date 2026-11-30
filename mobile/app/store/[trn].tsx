@@ -20,13 +20,14 @@ import { PremiumChromePill, PremiumGoldFrame } from '../../components/effects';
 import { CATS, formatHours, isStoreOpen, PAY } from '../../lib/constants';
 import {
   formatPurok,
-  getProducts,
+  getPublicStoreProducts,
   getStoreByTrn,
   hasAvailableQuantity,
   isStorePubliclyVisible,
   Product,
   Store,
 } from '../../lib/data';
+import { appAlert } from '../../lib/alert';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
 
 export default function StoreDetailScreen() {
@@ -39,29 +40,47 @@ export default function StoreDetailScreen() {
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const safeBack = () => (router.canGoBack() ? router.back() : router.replace('/(tabs)'));
+
+  const dialPhone = (rawPhone: string) => {
+    const clean = rawPhone.replace(/[^\d+]/g, '');
+    if (!clean) return;
+    Linking.openURL(`tel:${clean}`).catch(() => {
+      appAlert('Call unavailable', `Phone number: ${rawPhone}`);
+    });
+  };
+
+  const openDirections = (lat: number, lng: number) => {
+    Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`).catch(() => {
+      appAlert('Maps unavailable', `Coordinates: ${lat.toFixed(5)}, ${lng.toFixed(5)}`);
+    });
+  };
+
   useEffect(() => {
     let active = true;
     (async () => {
-      if (!trn) {
+      if (!trn || !session?.user?.id) {
         setLoading(false);
         return;
       }
-      const s = await getStoreByTrn(String(trn));
-      if (!active) return;
-      setStore(s);
-      if (s && isStorePubliclyVisible(s)) {
-        // getProducts already excludes marketplace_removed_at & locked products
-        const all = await getProducts([s]);
-        if (active) {
-          setProducts(all.filter((p) => p.store_id === s.id && hasAvailableQuantity(p)));
+      try {
+        const s = await getStoreByTrn(String(trn), session.user.id);
+        if (!active) return;
+        setStore(s);
+        if (s && (isStorePubliclyVisible(s) || s.user_id === session.user.id)) {
+          const storeProducts = await getPublicStoreProducts(s.id, s.user_id === session.user.id);
+          if (active) {
+            setProducts(storeProducts.filter((p) => hasAvailableQuantity(p)));
+          }
         }
+      } finally {
+        if (active) setLoading(false);
       }
-      if (active) setLoading(false);
     })();
     return () => {
       active = false;
     };
-  }, [trn]);
+  }, [session?.user?.id, trn]);
 
   if (loading) {
     return (
@@ -76,7 +95,7 @@ export default function StoreDetailScreen() {
       <View style={styles.centerScreen}>
         <Ionicons name="storefront-outline" size={38} color={COLORS.muted} />
         <Text style={styles.notFoundTitle}>Store not found</Text>
-        <Pressable onPress={() => router.back()} style={styles.backPill}>
+        <Pressable onPress={safeBack} style={styles.backPill}>
           <Text style={styles.backPillText}>Go back</Text>
         </Pressable>
       </View>
@@ -112,7 +131,7 @@ export default function StoreDetailScreen() {
             </View>
           )}
           <Pressable
-            onPress={() => router.back()}
+            onPress={safeBack}
             style={[styles.floatingBack, { top: insets.top + 10 }]}
             accessibilityLabel="Back"
           >
@@ -162,7 +181,7 @@ export default function StoreDetailScreen() {
                 <View style={styles.actionRow}>
                   {store.contact_number ? (
                     <Pressable
-                      onPress={() => Linking.openURL(`tel:${store.contact_number}`)}
+                      onPress={() => dialPhone(store.contact_number!)}
                       style={styles.callBtn}
                     >
                       <Ionicons name="call" size={16} color={COLORS.primaryDark} />
@@ -171,11 +190,7 @@ export default function StoreDetailScreen() {
                   ) : null}
                   {store.lat != null && store.lng != null ? (
                     <Pressable
-                      onPress={() =>
-                        Linking.openURL(
-                          `https://www.google.com/maps/dir/?api=1&destination=${store.lat},${store.lng}`
-                        )
-                      }
+                      onPress={() => openDirections(store.lat!, store.lng!)}
                       style={styles.dirBtn}
                     >
                       <Ionicons name="navigate-outline" size={16} color={COLORS.primary} />
@@ -212,7 +227,7 @@ export default function StoreDetailScreen() {
             <View style={styles.actionRow}>
               {store.contact_number ? (
                 <Pressable
-                  onPress={() => Linking.openURL(`tel:${store.contact_number}`)}
+                  onPress={() => dialPhone(store.contact_number!)}
                   style={styles.callBtn}
                 >
                   <Ionicons name="call" size={16} color={COLORS.primaryDark} />
@@ -221,11 +236,7 @@ export default function StoreDetailScreen() {
               ) : null}
               {store.lat != null && store.lng != null ? (
                 <Pressable
-                  onPress={() =>
-                    Linking.openURL(
-                      `https://www.google.com/maps/dir/?api=1&destination=${store.lat},${store.lng}`
-                    )
-                  }
+                  onPress={() => openDirections(store.lat!, store.lng!)}
                   style={styles.dirBtn}
                 >
                   <Ionicons name="navigate-outline" size={16} color={COLORS.primary} />
@@ -454,8 +465,8 @@ const styles = StyleSheet.create({
     color: COLORS.primaryDark,
     marginBottom: 10,
   },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, overflow: 'visible', paddingTop: 6 },
-  gridItem: { width: '48%', overflow: 'visible' },
+  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, overflow: 'visible', paddingTop: 6 },
+  gridItem: { flexBasis: '47%', flexGrow: 1, maxWidth: '49%', overflow: 'visible' },
   emptyCard: {
     backgroundColor: COLORS.card,
     borderRadius: RADIUS.lg,

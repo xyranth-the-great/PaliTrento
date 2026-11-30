@@ -46,8 +46,8 @@ export function DocCard({ label, url, status, note, canReview, busy, onPreview, 
       </View>
       {url && canReview ? (
         <View style={styles.btnRow}>
-          <Button title="Accept" icon="checkmark" small disabled={status === 'APPROVED'} loading={busy} onPress={onAccept} style={{ flex: 1 }} />
-          <Button title="Decline" icon="close" variant="danger" small disabled={status === 'REJECTED'} onPress={onDecline} style={{ flex: 1 }} />
+          <Button title="Accept" icon="checkmark" small disabled={status === 'APPROVED' || busy} loading={busy} onPress={onAccept} style={{ flex: 1 }} />
+          <Button title="Decline" icon="close" variant="danger" small disabled={status === 'REJECTED' || busy} onPress={onDecline} style={{ flex: 1 }} />
         </View>
       ) : null}
     </Card>

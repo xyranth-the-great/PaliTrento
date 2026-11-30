@@ -48,7 +48,8 @@ export function SwipeTabContent({
   latestRef.current = { activeKey, keys, onChangeKey, swipeEnabled };
 
   useEffect(() => {
-    const nextIdx = keys.indexOf(activeKey);
+    const list = latestRef.current.keys;
+    const nextIdx = list.indexOf(activeKey);
     const prevKey = prevKeyRef.current;
     const prevIdx = prevIdxRef.current;
 
@@ -70,7 +71,7 @@ export function SwipeTabContent({
     translateX.setValue(direction * dist);
     opacity.setValue(0.35);
 
-    Animated.parallel([
+    const anim = Animated.parallel([
       Animated.timing(translateX, {
         toValue: 0,
         duration,
@@ -83,8 +84,20 @@ export function SwipeTabContent({
         easing: Easing.out(Easing.quad),
         useNativeDriver: true,
       }),
-    ]).start();
-  }, [activeKey, keys, opacity, reduceMotion, slideDistance, translateX]);
+    ]);
+    anim.start();
+
+    return () => {
+      anim.stop();
+    };
+  }, [activeKey, opacity, reduceMotion, slideDistance, translateX]);
+
+  useEffect(() => {
+    return () => {
+      translateX.stopAnimation();
+      opacity.stopAnimation();
+    };
+  }, [opacity, translateX]);
 
   const panResponder = useMemo(
     () =>

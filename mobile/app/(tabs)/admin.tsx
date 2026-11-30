@@ -17,9 +17,10 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { BARANGAYS, CATS } from '../../lib/constants';
 import { Store } from '../../lib/data';
+import { useRequireRole } from '../../lib/guards';
 import { adminGetStores, adminStatus, PERMITS } from '../../lib/seller';
 import { AdminDashboardCounts, adminGetDashboardCounts } from '../../lib/admin';
-import { Chip, EmptyState, StatusBarCover, StatusPill } from '../../components/ui';
+import { Button, Chip, EmptyState, StatusBarCover, StatusPill } from '../../components/ui';
 import { SwipeTabContent } from '../../components/SwipeTabContent';
 import { COLORS, FONTS, RADIUS, SHADOW } from '../../lib/theme';
 
@@ -36,18 +37,30 @@ const EMPTY_COUNTS: AdminDashboardCounts = {
   removedProducts: 0,
 };
 
+function isStoreSuspended(s: AdminStore): boolean {
+  return Boolean(s.is_suspended || s.approval_status === 'SUSPENDED');
+}
+
 export default function AdminScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { allowed, checking } = useRequireRole('admin');
   const [stores, setStores] = useState<AdminStore[]>([]);
   const [hubCounts, setHubCounts] = useState<AdminDashboardCounts>(EMPTY_COUNTS);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>('PENDING');
   const [barangay, setBarangay] = useState('');
   const [search, setSearch] = useState('');
 
   const load = useCallback(async () => {
+    if (!allowed) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
+    setErrorMsg(null);
     try {
       const [storeList, summary] = await Promise.all([
         adminGetStores(),
@@ -55,26 +68,29 @@ export default function AdminScreen() {
       ]);
       setStores(storeList);
       setHubCounts(summary);
+    } catch (e: any) {
+      setErrorMsg(e?.message || 'Could not load admin dashboard.');
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [allowed]);
 
   useFocusEffect(
     useCallback(() => {
+      if (!allowed) return;
       load();
-    }, [load])
+    }, [allowed, load])
   );
 
   const counts = useMemo(
     () => ({
       PENDING: stores.filter(
-        (s) => !s.is_suspended && s.approval_status !== 'APPROVED' && s.approval_status !== 'REJECTED'
+        (s) => !isStoreSuspended(s) && s.approval_status !== 'APPROVED' && s.approval_status !== 'REJECTED'
       ).length,
-      APPROVED: stores.filter((s) => !s.is_suspended && s.approval_status === 'APPROVED').length,
-      REJECTED: stores.filter((s) => !s.is_suspended && s.approval_status === 'REJECTED').length,
-      SUSPENDED: stores.filter((s) => s.is_suspended).length,
+      APPROVED: stores.filter((s) => !isStoreSuspended(s) && s.approval_status === 'APPROVED').length,
+      REJECTED: stores.filter((s) => !isStoreSuspended(s) && s.approval_status === 'REJECTED').length,
+      SUSPENDED: stores.filter((s) => isStoreSuspended(s)).length,
       ALL: stores.length,
     }),
     [stores]
@@ -83,14 +99,15 @@ export default function AdminScreen() {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return stores.filter((s) => {
-      if (filter === 'SUSPENDED' && !s.is_suspended) return false;
+      const susp = isStoreSuspended(s);
+      if (filter === 'SUSPENDED' && !susp) return false;
       if (
         filter === 'PENDING' &&
-        (s.is_suspended || s.approval_status === 'APPROVED' || s.approval_status === 'REJECTED')
+        (susp || s.approval_status === 'APPROVED' || s.approval_status === 'REJECTED')
       ) {
         return false;
       }
-      if ((filter === 'APPROVED' || filter === 'REJECTED') && (s.is_suspended || s.approval_status !== filter)) {
+      if ((filter === 'APPROVED' || filter === 'REJECTED') && (susp || s.approval_status !== filter)) {
         return false;
       }
       if (barangay && s.barangay !== barangay) return false;
@@ -101,6 +118,16 @@ export default function AdminScreen() {
       return true;
     });
   }, [barangay, filter, search, stores]);
+
+  if (checking) {
+    return (
+      <View style={[styles.screen, { alignItems: 'center', justifyContent: 'center' }]}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!allowed) return null;
 
   const openReports = hubCounts.openBusinessReports + hubCounts.openProductReports;
   const hiddenTotal = hubCounts.removedStores + hubCounts.removedProducts;
@@ -183,9 +210,7 @@ export default function AdminScreen() {
           <ToolCard
             icon="document-text-outline"
             title="Permit docs"
-            sub="Submitted files"
-            badge={hubCounts.pendingDocs > 0 ? String(hubCounts.pendingDocs) : undefined}
-            badgeTone="warn"
+            sub="Archived uploads"
             onPress={() => router.push('/admin/verification-docs')}
           />
           <ToolCard
@@ -262,6 +287,13 @@ export default function AdminScreen() {
 
         {loading ? (
           <ActivityIndicator size="large" color={COLORS.primary} style={{ marginTop: 30 }} />
+        ) : errorMsg ? (
+          <EmptyState
+            icon="alert-circle-outline"
+            title="Could not load stores"
+            text={errorMsg}
+            action={<Button title="Retry" variant="soft" small onPress={load} style={{ marginTop: 8 }} />}
+          />
         ) : (
           <SwipeTabContent
             activeKey={filter}
@@ -406,7 +438,8 @@ const styles = StyleSheet.create({
   sectionTitle: { fontSize: 16.5, fontFamily: FONTS.extrabold, color: COLORS.ink, marginTop: 20, marginBottom: 10 },
   toolsGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
   toolCard: {
-    width: '48.4%',
+    flexBasis: '47%',
+    flexGrow: 1,
     backgroundColor: COLORS.card,
     borderRadius: RADIUS.lg,
     borderWidth: 1,

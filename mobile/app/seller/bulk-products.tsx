@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Image,
   KeyboardAvoidingView,
   Platform,
@@ -17,6 +16,8 @@ import { useRouter } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
+import { appAlert } from '../../lib/alert';
+import { useRequireRole } from '../../lib/guards';
 import {
   peso,
   PRODUCT_CATEGORIES,
@@ -39,6 +40,7 @@ import { DemoPaymentConfig, DemoPaymentModal } from '../../components/DemoPaymen
 import { COLORS, FONTS, RADIUS } from '../../lib/theme';
 
 const OTHER = '__OTHER__';
+const MAX_PRICE = 99_999_999.99;
 
 interface BulkRow {
   key: string;
@@ -70,6 +72,7 @@ export default function BulkAddProductsScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { session } = useAuth();
+  const { allowed, checking } = useRequireRole('business_owner');
   const userId = session?.user?.id;
 
   const [store, setStore] = useState<(Store & Record<string, any>) | null>(null);
@@ -79,23 +82,36 @@ export default function BulkAddProductsScreen() {
   const [rows, setRows] = useState<BulkRow[]>(() => [makeRow(), makeRow()]);
   const [savingProgress, setSavingProgress] = useState<string | null>(null);
   const [paymentConfig, setPaymentConfig] = useState<DemoPaymentConfig | null>(null);
+  const isBusy = Boolean(savingProgress);
 
   useEffect(() => {
+    let active = true;
     (async () => {
-      if (!userId) {
-        setLoading(false);
+      if (!allowed || !userId) {
+        if (active) setLoading(false);
         return;
       }
-      const s = await getMyStore(userId);
-      setStore(s);
-      if (s) {
-        const [prods, sd] = await Promise.all([getStoreProducts(s.id), getSubscriptionData(userId)]);
-        setExistingCount(prods.length);
-        setSub(sd);
+      try {
+        const s = await getMyStore(userId);
+        if (!active) return;
+        setStore(s);
+        if (s) {
+          const [prods, sd] = await Promise.all([
+            getStoreProducts(s.id),
+            getSubscriptionData(userId),
+          ]);
+          if (!active) return;
+          setExistingCount(prods.length);
+          setSub(sd);
+        }
+      } finally {
+        if (active) setLoading(false);
       }
-      setLoading(false);
     })();
-  }, [userId]);
+    return () => {
+      active = false;
+    };
+  }, [allowed, userId]);
 
   const premium = isPremiumActive(sub);
   const used = freeListingsUsed(sub, existingCount);
@@ -122,52 +138,67 @@ export default function BulkAddProductsScreen() {
   }, [premium, rows.length, used]);
 
   const updateRow = (key: string, patch: Partial<BulkRow>) => {
+    if (isBusy) return;
     setRows((prev) => prev.map((r) => (r.key === key ? { ...r, ...patch } : r)));
   };
 
   const removeRow = (key: string) => {
-    if (rows.length <= 2) return;
+    if (isBusy || rows.length <= 2) return;
     setRows((prev) => prev.filter((r) => r.key !== key));
   };
 
   const pickPhotoForRow = async (key: string, useCamera: boolean) => {
-    const perm = useCamera
-      ? await ImagePicker.requestCameraPermissionsAsync()
-      : await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) {
-      Alert.alert('Permission needed', 'Allow photo access to add product pictures.');
-      return;
-    }
-    const res = useCamera
-      ? await ImagePicker.launchCameraAsync({ quality: 0.85 })
-      : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.85 });
-    if (!res.canceled && res.assets[0]) {
-      updateRow(key, { photoUri: res.assets[0].uri });
+    if (isBusy) return;
+    try {
+      const perm = useCamera
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        appAlert('Permission needed', 'Allow photo access to add product pictures.');
+        return;
+      }
+      const res = useCamera
+        ? await ImagePicker.launchCameraAsync({ quality: 0.85 })
+        : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.85 });
+      if (!res.canceled && res.assets?.[0]) {
+        updateRow(key, { photoUri: res.assets[0].uri });
+      }
+    } catch (e: any) {
+      appAlert('Could not pick photo', e?.message || 'Please try again.');
     }
   };
 
   const validateRows = () => {
-    if (rows.length < 2) {
-      throw new Error('Add at least two products to use bulk add.');
+    if (rows.length < 1) {
+      throw new Error('Add at least one product to continue.');
     }
     return rows.map((r, idx) => {
       const cat = r.category === OTHER ? r.categoryOther.trim() : r.category;
       const unit = r.unit === OTHER ? r.unitOther.trim() : r.unit;
-      const priceNum = parseFloat(r.price);
-      if (!r.name.trim() || !cat || !unit || Number.isNaN(priceNum) || priceNum < 0) {
-        throw new Error(`Complete name, category, unit, and valid price for Product ${idx + 1}.`);
+      const priceNum = Number(r.price.trim());
+      if (!r.name.trim() || !cat || !unit || !r.price.trim() || !Number.isFinite(priceNum) || priceNum <= 0 || priceNum > MAX_PRICE) {
+        throw new Error(`Complete name, category, unit, and valid price (> ₱0) for Product ${idx + 1}.`);
+      }
+      const qtyTrim = r.quantity.trim();
+      let parsedQty: number | null = null;
+      if (qtyTrim) {
+        if (!/^\d+$/.test(qtyTrim)) {
+          throw new Error(`Enter a whole-number quantity (0 or more) for Product ${idx + 1}.`);
+        }
+        parsedQty = parseInt(qtyTrim, 10);
       }
       if (!r.photoUri) {
         throw new Error(`Choose a photo for Product ${idx + 1}.`);
       }
       return {
+        rowKey: r.key,
         input: {
           name: r.name.trim(),
           category: cat,
           unit,
           current_price: priceNum,
-          in_stock: true,
-          quantity: r.quantity.trim() ? parseInt(r.quantity, 10) : null,
+          in_stock: parsedQty === null || parsedQty > 0,
+          quantity: parsedQty,
         },
         photoUri: r.photoUri,
       };
@@ -175,7 +206,7 @@ export default function BulkAddProductsScreen() {
   };
 
   const runBatchInsert = async (
-    items: { input: any; photoUri: string }[],
+    items: { rowKey: string; input: any; photoUri: string }[],
     paidFlags: boolean[]
   ) => {
     if (!store || !userId) return;
@@ -185,26 +216,35 @@ export default function BulkAddProductsScreen() {
         setSavingProgress(`Saving product ${i + 1} of ${items.length}…`);
         await createProduct(userId, store.id, items[i].input, [items[i].photoUri], paidFlags[i]);
         saved += 1;
+        // Remove saved row immediately so retrying after a partial failure never duplicates or double-bills
+        const completedKey = items[i].rowKey;
+        setRows((prev) => prev.filter((r) => r.key !== completedKey));
+        setExistingCount((c) => c + 1);
       }
       setSavingProgress(null);
     } catch (e: any) {
       setSavingProgress(null);
       if (saved > 0) {
         throw new Error(
-          `Saved ${saved} of ${items.length} products before an error: ${e?.message || 'Retry remaining items.'}`
+          `Saved ${saved} of ${items.length} products before an error: ${e?.message || 'Only the remaining items stay queued.'}`
         );
       }
       throw e;
     }
   };
 
+  const goBackSafe = () => {
+    if (router.canGoBack()) router.back();
+    else router.replace('/(tabs)/store');
+  };
+
   const handleSubmit = async () => {
-    if (!store || !userId || !manageable) return;
+    if (!store || !userId || !manageable || isBusy) return;
     let parsed;
     try {
       parsed = validateRows();
     } catch (e: any) {
-      Alert.alert('Incomplete form', e?.message || 'Please check all product fields.');
+      appAlert('Incomplete form', e?.message || 'Please check all product fields.');
       return;
     }
 
@@ -220,22 +260,22 @@ export default function BulkAddProductsScreen() {
         onPay: async () => {
           await runBatchInsert(parsed, paidFlags);
         },
-        onDone: () => router.back(),
+        onDone: goBackSafe,
       });
       return;
     }
 
     try {
       await runBatchInsert(parsed, paidFlags);
-      Alert.alert('Products added', `${parsed.length} products were added to ${store.business_name}.`, [
-        { text: 'OK', onPress: () => router.back() },
+      appAlert('Products added', `${parsed.length} products were added to ${store.business_name}.`, [
+        { text: 'OK', onPress: goBackSafe },
       ]);
     } catch (e: any) {
-      Alert.alert('Bulk add incomplete', e?.message || 'Could not add all products.');
+      appAlert('Bulk add incomplete', e?.message || 'Could not add all products.');
     }
   };
 
-  if (loading) {
+  if (checking || loading) {
     return (
       <View style={[styles.screen, styles.center]}>
         <ActivityIndicator size="large" color={COLORS.primary} />
@@ -243,17 +283,21 @@ export default function BulkAddProductsScreen() {
     );
   }
 
+  if (!allowed) return null;
+
   return (
     <View style={styles.screen}>
       <StatusBar style="dark" />
       <ScreenHeader
         title="Bulk Add Products"
-        subtitle={`${rows.length} products queued`}
+        subtitle={`${rows.length} product${rows.length === 1 ? '' : 's'} queued`}
+        fallbackHref="/(tabs)/store"
         right={
           manageable ? (
             <Pressable
+              disabled={isBusy}
               onPress={() => setRows((prev) => [...prev, makeRow()])}
-              style={styles.addRowBtn}
+              style={[styles.addRowBtn, isBusy && { opacity: 0.45 }]}
             >
               <Ionicons name="add" size={16} color={COLORS.primary} />
               <Text style={styles.addRowText}>Row</Text>
@@ -268,13 +312,13 @@ export default function BulkAddProductsScreen() {
             icon="lock-closed-outline"
             title="Approval required"
             text="You can bulk-add products after Admin approves your store."
-            action={<Button title="Go back" onPress={() => router.back()} small />}
+            action={<Button title="Go back" onPress={goBackSafe} small />}
           />
         </View>
       ) : (
         <KeyboardAvoidingView
           style={{ flex: 1 }}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         >
           <ScrollView
             showsVerticalScrollIndicator={false}
@@ -422,6 +466,7 @@ export default function BulkAddProductsScreen() {
               title="Add another product row"
               icon="add-circle-outline"
               variant="outline"
+              disabled={isBusy}
               onPress={() => setRows((prev) => [...prev, makeRow()])}
             />
           </ScrollView>

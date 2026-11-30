@@ -1,6 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
-  Alert,
   Image,
   Pressable,
   ScrollView,
@@ -11,10 +10,11 @@ import {
 import { StatusBar } from 'expo-status-bar';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
 import { useNotifications } from '../../context/NotificationContext';
+import { appAlert } from '../../lib/alert';
 import { AccountWarning, getAccountWarnings } from '../../lib/seller';
 import { StatusBarCover } from '../../components/ui';
 import { FadeInView } from '../../components/FadeInView';
@@ -28,13 +28,23 @@ export default function AccountScreen() {
   const { unreadCount } = useNotifications();
   const [warnings, setWarnings] = useState<AccountWarning[]>([]);
 
-  useEffect(() => {
-    if (!session?.user?.id) {
-      setWarnings([]);
-      return;
-    }
-    getAccountWarnings(session.user.id).then(setWarnings);
-  }, [session?.user?.id]);
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      if (!session?.user?.id) {
+        setWarnings([]);
+        return;
+      }
+      getAccountWarnings(session.user.id)
+        .then((list) => {
+          if (active) setWarnings(list);
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }, [session?.user?.id])
+  );
 
   const displayName =
     profile?.full_name || session?.user?.user_metadata?.full_name || 'PaliTrento User';
@@ -47,7 +57,7 @@ export default function AccountScreen() {
     .join('');
 
   const confirmSignOut = () => {
-    Alert.alert('Log out?', 'You will need to sign in again to access PaliTrento.', [
+    appAlert('Log out?', 'You will need to sign in again to access PaliTrento.', [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Log out',

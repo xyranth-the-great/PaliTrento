@@ -94,24 +94,44 @@ export function peso(n: number | string | null | undefined): string {
   );
 }
 
+export function formatUnitLabel(unit?: string | null): string {
+  if (!unit) return 'per unit';
+  const raw = (UNITS[unit] || String(unit)).trim();
+  if (!raw) return 'per unit';
+  return /^per\s+/i.test(raw) ? raw : `per ${raw}`;
+}
+
 function toMins(t: string): number {
-  const [h, m] = t.split(':').map(Number);
-  return h * 60 + (m || 0);
+  const parts = String(t).split(':');
+  const h = Number(parts[0]);
+  const m = Number(parts[1] ?? 0);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return NaN;
+  return h * 60 + m;
 }
 
 export function isStoreOpen(s?: { open_time?: string | null; close_time?: string | null } | null): boolean {
   if (!s?.open_time || !s?.close_time) return false;
+  const open = toMins(s.open_time);
+  const close = toMins(s.close_time);
+  if (!Number.isFinite(open) || !Number.isFinite(close)) return false;
   const now = new Date();
   const mins = now.getHours() * 60 + now.getMinutes();
-  return mins >= toMins(s.open_time) && mins < toMins(s.close_time);
+  // Support overnight operating hours (e.g. 18:00 – 02:00 or 00:00)
+  if (close <= open) {
+    return mins >= open || mins < close;
+  }
+  return mins >= open && mins < close;
 }
 
 export function formatClock(t?: string | null): string {
   if (!t) return '';
-  let [h, m] = t.split(':').map(Number);
+  const parts = String(t).split(':');
+  let h = Number(parts[0]);
+  const m = Number(parts[1] ?? 0);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return '';
   const ap = h >= 12 ? 'PM' : 'AM';
   h = h % 12 || 12;
-  return `${h}:${String(m || 0).padStart(2, '0')} ${ap}`;
+  return `${h}:${String(m).padStart(2, '0')} ${ap}`;
 }
 
 export function formatHours(s?: { open_time?: string | null; close_time?: string | null } | null): string {
@@ -141,7 +161,7 @@ export function distanceMiles(
   const dLng = toRad(b.lng - a.lng);
   const sin1 = Math.sin(dLat / 2);
   const sin2 = Math.sin(dLng / 2);
-  const h = sin1 * sin1 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sin2 * sin2;
+  const h = Math.min(1, Math.max(0, sin1 * sin1 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sin2 * sin2));
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 

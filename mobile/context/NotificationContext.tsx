@@ -7,7 +7,6 @@ import { supabase } from '../lib/supabase';
 import {
   ensureDefaultMobilePushEnabled,
   fetchAllNotifications,
-  getMessageNotificationOrders,
   getNotificationPreferences,
   getOwnedStoreIds,
   ORDER_STATUS_LABELS,
@@ -38,10 +37,12 @@ export interface InAppToast {
 
 interface NotificationContextValue {
   unreadCount: number;
+  setUnreadCountDirect: (count: number) => void;
   refreshUnreadCount: () => Promise<void>;
   activeToast: InAppToast | null;
   showToast: (toast: Omit<InAppToast, 'id'>) => void;
   dismissToast: () => void;
+  setActiveChatOrderId: (orderId: string | null) => void;
   pushState: PushRegistrationResult;
   refreshPushRegistration: () => Promise<PushRegistrationResult>;
 }
@@ -55,7 +56,7 @@ const DEFAULT_PUSH_STATE: PushRegistrationResult = {
 const NotificationContext = createContext<NotificationContextValue | null>(null);
 
 export function NotificationProvider({ children }: { children: React.ReactNode }) {
-  const { session, profile, restriction, needsRoleChoice } = useAuth();
+  const { session, profile, profileLoaded, loading, restriction, needsRoleChoice } = useAuth();
   const router = useRouter();
   const segments = useSegments();
   const segmentsRef = useRef<string[]>([]);
@@ -66,12 +67,23 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const [pushState, setPushState] = useState<PushRegistrationResult>(DEFAULT_PUSH_STATE);
   const pushRegisteredRef = useRef(false);
   pushRegisteredRef.current = pushState.status === 'registered';
+  const activeChatOrderIdRef = useRef<string | null>(null);
   const dismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const seenWarningBucketsRef = useRef<Set<string>>(new Set());
 
+  const setActiveChatOrderId = useCallback((orderId: string | null) => {
+    activeChatOrderIdRef.current = orderId;
+  }, []);
+
+  const setUnreadCountDirect = useCallback((count: number) => {
+    const safe = Math.max(0, Math.floor(count));
+    setUnreadCount(safe);
+    syncAppBadgeCount(safe);
+  }, []);
+
   const userId = session?.user?.id || null;
   const isBusinessOwner = (profile?.role ?? session?.user?.user_metadata?.role) === 'business_owner';
-  const enabled = Boolean(userId && !restriction && !needsRoleChoice);
+  const enabled = Boolean(userId && !loading && profileLoaded && !restriction && !needsRoleChoice);
 
   const dismissToast = useCallback(() => {
     if (dismissTimerRef.current) {
@@ -240,6 +252,9 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     checkUnseenWarnings();
   }, [checkUnseenWarnings, refreshPushRegistration, refreshUnreadCount]);
 
+  const refreshUnreadCountRef = useRef(refreshUnreadCount);
+  refreshUnreadCountRef.current = refreshUnreadCount;
+
   // Listen for native notification taps (foreground, background, and cold-start)
   useEffect(() => {
     if (Platform.OS === 'web' || !enabled) return;
@@ -247,6 +262,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     let responseSub: { remove: () => void } | null = null;
     let receivedSub: { remove: () => void } | null = null;
     let tokenSub: { remove: () => void } | null = null;
+    let coldStartTimer: ReturnType<typeof setTimeout> | null = null;
 
     const handleTapData = (data?: Record<string, unknown> | null) => {
       const target = resolveNotificationTapRoute(data);
@@ -262,12 +278,14 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         const Notifications = await import('expo-notifications');
         if (!active) return;
 
-        // Cold-start tap check
+        // Cold-start tap check — defer briefly so RootNavigator settles onto /(tabs) first
         const last = Notifications.getLastNotificationResponse();
         if (last?.notification?.request?.content?.data) {
           const data = last.notification.request.content.data as Record<string, unknown>;
           Notifications.clearLastNotificationResponse();
-          handleTapData(data);
+          coldStartTimer = setTimeout(() => {
+            if (active) handleTapData(data);
+          }, 350);
         }
 
         // Foreground / background tap listener
@@ -280,7 +298,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
 
         // Refresh inbox count when remote FCM push arrives while foregrounded
         receivedSub = Notifications.addNotificationReceivedListener(() => {
-          refreshUnreadCount();
+          refreshUnreadCountRef.current();
         });
 
         // Sync rotated FCM token automatically when OS refreshes it
@@ -299,11 +317,12 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
 
     return () => {
       active = false;
+      if (coldStartTimer) clearTimeout(coldStartTimer);
       responseSub?.remove();
       receivedSub?.remove();
       tokenSub?.remove();
     };
-  }, [enabled, refreshUnreadCount, router, userId]);
+  }, [enabled, router, userId]);
 
   // Refresh unread count & catch up any unseen warnings when app returns to foreground (plus lightweight 20s fallback poll while active)
   useEffect(() => {
@@ -437,45 +456,52 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         .subscribe();
       channels.push(modWarnCh);
 
-      // 2. Order status changes (live toast + native push + bell refresh)
+      // 2. Order status changes — listen to INSERT on order_status_notifications (only fires on genuine status transitions, avoiding REPLICA IDENTITY FULL duplicate alerts)
       const orderStatusCh = supabase
         .channel(`rn-order-toast-${userId}`)
         .on(
           'postgres_changes',
           {
-            event: 'UPDATE',
+            event: 'INSERT',
             schema: 'public',
-            table: 'orders',
+            table: 'order_status_notifications',
             filter: `buyer_id=eq.${userId}`,
           },
           async (payload) => {
             if (cancelled) return;
-            const order = payload.new as any;
-            const oldOrder = payload.old as any;
+            const row = payload.new as any;
             const notifying = ['CONFIRMED', 'READY_FOR_PICKUP', 'COMPLETED', 'CANCELLED', 'EXPIRED'];
-            if (!order || order.status === oldOrder?.status || !notifying.includes(order.status)) {
+            if (!row || !notifying.includes(row.new_status)) {
               return;
             }
 
             refreshUnreadCount();
 
             const prefs = await getNotificationPreferences(userId);
-            const mandatory = ['READY_FOR_PICKUP', 'EXPIRED'].includes(order.status);
+            const mandatory = ['READY_FOR_PICKUP', 'EXPIRED'].includes(row.new_status);
             if (!prefs.orders && !mandatory) return;
 
-            const statusLabel = ORDER_STATUS_LABELS[order.status] || order.status;
+            // Fetch order details for deadline/cancellation reason
+            const { data: order } = await supabase
+              .from('orders')
+              .select('id, status, ready_at, cancellation_reason, cancellation_actor')
+              .eq('id', row.order_id)
+              .maybeSingle();
+            if (cancelled) return;
+
+            const statusLabel = ORDER_STATUS_LABELS[row.new_status] || row.new_status;
             const statusMessages: Record<string, string> = {
               CONFIRMED: 'Your order has been confirmed!',
-              READY_FOR_PICKUP: `Ready for pickup. ${pickupDeadlineNotice(order.ready_at)}`,
+              READY_FOR_PICKUP: `Ready for pickup. ${pickupDeadlineNotice(order?.ready_at)}`,
               COMPLETED: 'Your order has been completed!',
               CANCELLED:
-                order.cancellation_actor === 'CUSTOMER'
+                order?.cancellation_actor === 'CUSTOMER'
                   ? 'You cancelled this reservation.'
-                  : order.cancellation_actor === 'BUSINESS_OWNER'
-                  ? `Store cancelled your reservation.${order.cancellation_reason ? ` Reason: ${order.cancellation_reason}` : ''}`
-                  : `Reservation cancelled.${order.cancellation_reason ? ` Reason: ${order.cancellation_reason}` : ''}`,
+                  : order?.cancellation_actor === 'BUSINESS_OWNER'
+                  ? `Store cancelled your reservation.${order?.cancellation_reason ? ` Reason: ${order.cancellation_reason}` : ''}`
+                  : `Reservation cancelled.${order?.cancellation_reason ? ` Reason: ${order.cancellation_reason}` : ''}`,
               EXPIRED:
-                order.cancellation_reason ||
+                order?.cancellation_reason ||
                 'Your reservation expired because it was not picked up within 72 hours.',
             };
             const statusTone: Record<string, Tone> = {
@@ -485,16 +511,17 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
               CANCELLED: 'bad',
               EXPIRED: 'bad',
             };
-            const title = `Order ${statusLabel} (#${String(order.id).slice(0, 8)})`;
-            const body = statusMessages[order.status] || `Status updated to ${statusLabel}`;
+            const shortId = String(row.order_id || '').slice(0, 8);
+            const title = `Order ${statusLabel} (#${shortId})`;
+            const body = statusMessages[row.new_status] || `Status updated to ${statusLabel}`;
 
             showToast({
               tag: `ORDER ${statusLabel.toUpperCase()}`,
-              title: `Order #${String(order.id).slice(0, 8)}`,
+              title: `Order #${shortId}`,
               body,
-              tone: statusTone[order.status] || 'info',
+              tone: statusTone[row.new_status] || 'info',
               onPress: () =>
-                router.push({ pathname: '/(tabs)/orders', params: { orderId: order.id } }),
+                router.push({ pathname: '/(tabs)/orders', params: { orderId: row.order_id } }),
             });
 
             if ((prefs.push || mandatory) && !pushRegisteredRef.current) {
@@ -502,21 +529,9 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
                 title,
                 body,
                 channelId: 'orders',
-                data: { pathname: '/(tabs)/orders', params: { orderId: order.id } },
+                data: { pathname: '/(tabs)/orders', params: { orderId: row.order_id } },
               });
             }
-          }
-        )
-        .on(
-          'postgres_changes',
-          {
-            event: 'INSERT',
-            schema: 'public',
-            table: 'order_status_notifications',
-            filter: `buyer_id=eq.${userId}`,
-          },
-          () => {
-            if (!cancelled) refreshUnreadCount();
           }
         )
         .subscribe();
@@ -568,10 +583,8 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         }
       }
 
-      // 4. Unread chat messages on user's orders
-      const orders = await getMessageNotificationOrders(userId);
-      if (!cancelled && orders.length > 0) {
-        const orderIds = orders.map((o) => o.id);
+      // 4. Unread chat messages on ALL of the user's orders (RLS scopes events strictly to user's orders, so new orders & >100 orders work live)
+      if (!cancelled) {
         const msgCh = supabase
           .channel(`rn-msg-notif-${userId}`)
           .on(
@@ -580,7 +593,6 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
               event: 'INSERT',
               schema: 'public',
               table: 'messages',
-              filter: `order_id=in.(${orderIds.join(',')})`,
             },
             async (payload) => {
               if (cancelled) return;
@@ -591,8 +603,13 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
 
               refreshUnreadCount();
 
-              // Avoid interrupting while already reading chat
-              if (segmentsRef.current[0] === 'chat') return;
+              // Only suppress toast if user is currently viewing THIS exact order's chat
+              if (
+                segmentsRef.current[0] === 'chat' &&
+                activeChatOrderIdRef.current === String(msg.order_id)
+              ) {
+                return;
+              }
 
               const title = `New message • Order #${String(msg.order_id).slice(0, 8)}`;
               const body = msg.content || 'Sent you a message';
@@ -636,19 +653,23 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const contextValue = useMemo<NotificationContextValue>(
     () => ({
       unreadCount,
+      setUnreadCountDirect,
       refreshUnreadCount,
       activeToast,
       showToast,
       dismissToast,
+      setActiveChatOrderId,
       pushState,
       refreshPushRegistration,
     }),
     [
       unreadCount,
+      setUnreadCountDirect,
       refreshUnreadCount,
       activeToast,
       showToast,
       dismissToast,
+      setActiveChatOrderId,
       pushState,
       refreshPushRegistration,
     ]

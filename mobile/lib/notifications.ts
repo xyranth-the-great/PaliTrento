@@ -114,9 +114,8 @@ export function getPickupCountdown(
 
 export async function getNotificationPreferences(userId: string): Promise<NotificationPreferences> {
   try {
-    const [optOut, defaultApplied, dbRes] = await Promise.all([
+    const [optOut, dbRes] = await Promise.all([
       AsyncStorage.getItem(`${MOBILE_PUSH_OPTOUT_PREFIX}${userId}`).catch(() => null),
-      AsyncStorage.getItem(`${MOBILE_PUSH_DEFAULT_APPLIED_PREFIX}${userId}`).catch(() => null),
       supabase
         .from('notification_preferences')
         .select('orders, messages, price_caps, store_announcements, push')
@@ -124,16 +123,15 @@ export async function getNotificationPreferences(userId: string): Promise<Notifi
         .maybeSingle(),
     ]);
     const userOptedOutOnMobile = optOut === '1';
-    const needsMobileDefault = !userOptedOutOnMobile && defaultApplied !== '1';
 
     if (!dbRes.error && dbRes.data) {
       const data = dbRes.data;
       return {
         orders: data.orders !== false,
         messages: data.messages !== false,
-        price_caps: needsMobileDefault ? true : data.price_caps !== false,
-        store_announcements: needsMobileDefault ? true : data.store_announcements !== false,
-        push: needsMobileDefault ? true : data.push !== false,
+        price_caps: data.price_caps !== false,
+        store_announcements: data.store_announcements !== false,
+        push: userOptedOutOnMobile ? false : data.push !== false,
       };
     }
     if (userOptedOutOnMobile) {
@@ -146,24 +144,42 @@ export async function getNotificationPreferences(userId: string): Promise<Notifi
 }
 
 /**
- * Ensures every mobile user has push notifications enabled by default once,
- * while respecting any explicit opt-out toggled later in Settings.
+ * Seeds default notification preferences ONLY if the user has no saved DB row yet,
+ * preserving any preferences already customized on the website or another device.
  */
 export async function ensureDefaultMobilePushEnabled(userId: string): Promise<NotificationPreferences> {
   const optOutKey = `${MOBILE_PUSH_OPTOUT_PREFIX}${userId}`;
   const appliedKey = `${MOBILE_PUSH_DEFAULT_APPLIED_PREFIX}${userId}`;
   try {
-    const [optOut, applied] = await Promise.all([
+    const [optOut, applied, existingRes] = await Promise.all([
       AsyncStorage.getItem(optOutKey),
       AsyncStorage.getItem(appliedKey),
+      supabase
+        .from('notification_preferences')
+        .select('orders, messages, price_caps, store_announcements, push')
+        .eq('id', userId)
+        .maybeSingle(),
     ]);
+
+    if (!existingRes.error && existingRes.data) {
+      await AsyncStorage.setItem(appliedKey, '1').catch(() => {});
+      const row = existingRes.data;
+      return {
+        orders: row.orders !== false,
+        messages: row.messages !== false,
+        price_caps: row.price_caps !== false,
+        store_announcements: row.store_announcements !== false,
+        push: optOut === '1' ? false : row.push !== false,
+      };
+    }
+
     if (optOut === '1' || applied === '1') {
       return getNotificationPreferences(userId);
     }
 
     const prefs: NotificationPreferences = { ...DEFAULT_NOTIFICATION_PREFS };
     await AsyncStorage.setItem(appliedKey, '1');
-    await AsyncStorage.setItem('palitrento_notifications', JSON.stringify(prefs));
+    await AsyncStorage.setItem(`palitrento_notifications_${userId}`, JSON.stringify(prefs));
     await supabase.from('notification_preferences').upsert(
       {
         id: userId,
@@ -174,7 +190,7 @@ export async function ensureDefaultMobilePushEnabled(userId: string): Promise<No
         push: true,
         updated_at: new Date().toISOString(),
       },
-      { onConflict: 'id' }
+      { onConflict: 'id', ignoreDuplicates: true }
     );
     return prefs;
   } catch {
@@ -288,17 +304,21 @@ export async function fetchAllNotifications(
       if (!orders.length) return [];
 
       const orderMap = new Map(orders.map((o) => [o.id, o]));
-      const { data: messages, error } = await supabase
-        .from('messages')
-        .select('id, order_id, sender_id, content, created_at, read_at')
-        .in(
-          'order_id',
-          orders.map((o) => o.id)
-        )
-        .neq('sender_id', userId)
-        .order('created_at', { ascending: false })
-        .limit(80);
-      if (error || !messages) return [];
+      const orderIds = orders.map((o) => o.id);
+      const allMessages: any[] = [];
+      for (let i = 0; i < orderIds.length; i += 100) {
+        const { data: chunk, error } = await supabase
+          .from('messages')
+          .select('id, order_id, sender_id, content, created_at, read_at')
+          .in('order_id', orderIds.slice(i, i + 100))
+          .neq('sender_id', userId)
+          .order('created_at', { ascending: false })
+          .limit(80);
+        if (!error && chunk) allMessages.push(...chunk);
+      }
+      allMessages.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+      const messages = allMessages.slice(0, 80);
+      if (!messages.length) return [];
 
       const senderNames = new Map<string, string>();
       const sellerOrderIds = [
@@ -384,16 +404,23 @@ export async function fetchAllNotifications(
     })(),
   ]);
 
-  // Process advisories + read state
-  const rawAdvisories = (advisoriesRes.data || []) as any[];
+  // Process advisories + read state (respecting user preferences while preserving EMERGENCY & direct alerts)
+  const rawAdvisories = ((advisoriesRes.data || []) as any[]).filter((a) => {
+    if (a.recipient_id === userId || a.category === 'EMERGENCY') return true;
+    if (a.category === 'PRICE_CAP' && !prefs.price_caps) return false;
+    if ((a.category === 'ANNOUNCEMENT' || a.category === 'GENERAL') && !prefs.store_announcements) {
+      return false;
+    }
+    return true;
+  });
   const advisoryIds = rawAdvisories.map((a) => a.id);
   const readAdvisoryIds = new Set<string>();
-  if (advisoryIds.length > 0) {
+  for (let i = 0; i < advisoryIds.length; i += 100) {
     const { data: reads } = await supabase
       .from('notification_reads')
       .select('advisory_id')
       .eq('user_id', userId)
-      .in('advisory_id', advisoryIds);
+      .in('advisory_id', advisoryIds.slice(i, i + 100));
     (reads || []).forEach((r: { advisory_id: string }) => readAdvisoryIds.add(r.advisory_id));
   }
 
@@ -446,9 +473,12 @@ export async function fetchAllNotifications(
 export async function markAdvisoryRead(userId: string, advisoryId: string): Promise<void> {
   const { error } = await supabase
     .from('notification_reads')
-    .upsert({ user_id: userId, advisory_id: advisoryId });
+    .upsert(
+      { user_id: userId, advisory_id: advisoryId },
+      { onConflict: 'user_id,advisory_id', ignoreDuplicates: true }
+    );
   if (error) {
-    await supabase.from('notification_reads').upsert({ user_id: userId, advisory_id: advisoryId });
+    console.warn('markAdvisoryRead error:', error.message);
   }
 }
 
@@ -481,50 +511,60 @@ export async function markReservationRead(
 export async function markAllNotificationsRead(
   userId: string,
   isBusinessOwner: boolean
-): Promise<void> {
+): Promise<{ error: Error | null }> {
   const now = new Date().toISOString();
+  const errors: string[] = [];
 
-  const { data: advisories } = await supabase
+  const { data: advisories, error: advFetchErr } = await supabase
     .from('advisories')
     .select('id')
     .lte('published_at', now)
     .or(
       `and(recipient_id.is.null,expires_at.is.null),and(recipient_id.is.null,expires_at.gt.${now}),and(recipient_id.eq.${userId},expires_at.is.null),and(recipient_id.eq.${userId},expires_at.gt.${now})`
     );
+  if (advFetchErr) errors.push(advFetchErr.message);
   if (advisories?.length) {
     const rows = advisories.map((a: { id: string }) => ({ user_id: userId, advisory_id: a.id }));
-    await supabase.from('notification_reads').upsert(rows);
+    for (let i = 0; i < rows.length; i += 100) {
+      const { error } = await supabase
+        .from('notification_reads')
+        .upsert(rows.slice(i, i + 100), { onConflict: 'user_id,advisory_id', ignoreDuplicates: true });
+      if (error) errors.push(error.message);
+    }
   }
 
   const orders = await getMessageNotificationOrders(userId);
-  if (orders.length > 0) {
-    await supabase
+  const orderIds = orders.map((o) => o.id);
+  for (let i = 0; i < orderIds.length; i += 100) {
+    const { error } = await supabase
       .from('messages')
       .update({ read_at: now })
-      .in(
-        'order_id',
-        orders.map((o) => o.id)
-      )
+      .in('order_id', orderIds.slice(i, i + 100))
       .neq('sender_id', userId)
       .is('read_at', null);
+    if (error) errors.push(error.message);
   }
 
-  await supabase
+  const { error: statusErr } = await supabase
     .from('order_status_notifications')
     .update({ read_at: now })
     .eq('buyer_id', userId)
     .is('read_at', null);
+  if (statusErr) errors.push(statusErr.message);
 
   if (isBusinessOwner) {
     const storeIds = await getOwnedStoreIds(userId);
     if (storeIds.length > 0) {
-      await supabase
+      const { error: resErr } = await supabase
         .from('reservation_notifications')
         .update({ read_at: now })
         .eq('owner_id', userId)
         .is('read_at', null);
+      if (resErr) errors.push(resErr.message);
     }
   }
+
+  return { error: errors.length > 0 ? new Error(errors[0]) : null };
 }
 
 export async function dismissNotifications(
@@ -562,7 +602,8 @@ export function resolveAdvisoryAction(
       return { pathname: '/(tabs)/orders', params: orderId ? { orderId } : undefined };
     }
     if (path === '/dashboard') {
-      return { pathname: '/(tabs)/store' };
+      const tab = u.searchParams.get('tab');
+      return { pathname: '/(tabs)/store', params: tab ? { tab } : undefined };
     }
     if (path === '/admin' || path === '/admin-verification') {
       return { pathname: '/(tabs)/admin' };
@@ -609,7 +650,8 @@ export function resolveAdvisoryAction(
       if (orderId) return { pathname: '/chat/[orderId]', params: { orderId } };
     }
     if (path === '/support') {
-      return { pathname: '/support' };
+      const category = u.searchParams.get('category');
+      return { pathname: '/support', params: category ? { category } : undefined };
     }
     if (path === '/settings') {
       const tab = u.searchParams.get('tab');

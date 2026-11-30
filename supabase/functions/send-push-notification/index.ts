@@ -172,9 +172,9 @@ async function sendWebPushNotifications(
     } catch (err) {
       console.error(`Failed to send to ${sub.user_id}:`, err);
       // If subscription is invalid (410 Gone), delete it
-      if (err.status === 410) {
+      if ((err as any)?.status === 410) {
         const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
-        const serviceRoleKey = Deno.env.get('SERVICE_ROLE_KEY')!;
+        const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? Deno.env.get('SERVICE_ROLE_KEY')!;
         const supabase = createClient(supabaseUrl, serviceRoleKey);
         await supabase
           .from('push_subscriptions')
@@ -195,7 +195,7 @@ async function sendPushToSubscription(
   vapidSubject: string
 ): Promise<boolean> {
   // Generate VAPID headers
-  const vapidHeaders = generateVAPIDHeaders(
+  const vapidHeaders = await generateVAPIDHeaders(
     subscription.endpoint,
     vapidPublicKey,
     vapidPrivateKey,
@@ -222,12 +222,12 @@ async function sendPushToSubscription(
   return true;
 }
 
-function generateVAPIDHeaders(
+async function generateVAPIDHeaders(
   endpoint: string,
   vapidPublicKey: string,
   vapidPrivateKey: string,
   vapidSubject: string
-): Record<string, string> {
+): Promise<Record<string, string>> {
   const url = new URL(endpoint);
   const audience = `${url.protocol}//${url.host}`;
 

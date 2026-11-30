@@ -104,7 +104,7 @@ export default function HomeScreen() {
         .map((x) => x.store);
 
       const available = products
-        .filter(hasAvailableQuantity)
+        .filter((p) => Boolean(p.in_stock) && hasAvailableQuantity(p))
         .sort(
           (a, b) =>
             Number(Boolean(map[b.store_id]?.is_premium)) -
@@ -443,16 +443,34 @@ export default function HomeScreen() {
               </View>
 
               <View style={styles.nearbyList}>
-                {nearbyStores.slice(0, 6).map((item) => (
-                  <StoreCard
-                    key={item.id}
-                    store={item}
-                    variant="row"
-                    onPress={() =>
-                      router.push({ pathname: '/store/[trn]', params: { trn: item.trn_code } })
-                    }
-                  />
-                ))}
+                {nearbyStores.length === 0 ? (
+                  <View style={styles.nearbyEmpty}>
+                    <Ionicons name="storefront-outline" size={24} color={COLORS.muted} />
+                    <Text style={styles.nearbyEmptyText}>
+                      No verified stores found nearby right now.
+                    </Text>
+                    <Pressable
+                      onPress={() => {
+                        setRefreshing(true);
+                        loadData();
+                      }}
+                      style={styles.nearbyRetryBtn}
+                    >
+                      <Text style={styles.nearbyRetryText}>Refresh</Text>
+                    </Pressable>
+                  </View>
+                ) : (
+                  nearbyStores.slice(0, 6).map((item) => (
+                    <StoreCard
+                      key={item.id}
+                      store={item}
+                      variant="row"
+                      onPress={() =>
+                        router.push({ pathname: '/store/[trn]', params: { trn: item.trn_code } })
+                      }
+                    />
+                  ))
+                )}
               </View>
             </View>
           </FadeInView>
@@ -803,11 +821,13 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     paddingHorizontal: 16,
     paddingTop: 6,
-    gap: 12,
+    gap: 10,
     overflow: 'visible',
   },
   prodGridItem: {
-    width: '48%',
+    flexBasis: '47%',
+    flexGrow: 1,
+    maxWidth: '49%',
     overflow: 'visible',
   },
   nearbyList: {
@@ -815,4 +835,28 @@ const styles = StyleSheet.create({
     gap: 12,
     overflow: 'visible',
   },
+  nearbyEmpty: {
+    alignItems: 'center',
+    paddingVertical: 22,
+    paddingHorizontal: 16,
+    borderRadius: RADIUS.lg,
+    backgroundColor: COLORS.card,
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    gap: 6,
+  },
+  nearbyEmptyText: {
+    fontSize: 12.5,
+    fontFamily: FONTS.medium,
+    color: COLORS.muted,
+    textAlign: 'center',
+  },
+  nearbyRetryBtn: {
+    marginTop: 4,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: RADIUS.pill,
+    backgroundColor: COLORS.primarySoft,
+  },
+  nearbyRetryText: { fontSize: 12, fontFamily: FONTS.bold, color: COLORS.primary },
 });

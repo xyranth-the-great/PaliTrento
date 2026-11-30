@@ -100,7 +100,7 @@ export function isStorePubliclyVisible(s: Store): boolean {
 export function hasAvailableQuantity(p: Product): boolean {
   if (p.quantity == null) return true;
   const q = Number(p.quantity);
-  return !Number.isFinite(q) || q > 0;
+  return Number.isFinite(q) && q > 0;
 }
 
 export function getProductImages(p: Product): string[] {
@@ -153,13 +153,16 @@ export async function getFeaturedStores(): Promise<Store[]> {
 
 export async function getProducts(existingStores?: Store[]): Promise<Product[]> {
   const [prodRes, stores, lockRes] = await Promise.all([
-    supabase.from('products').select('*').order('name'),
+    supabase.from('products').select('*').is('marketplace_removed_at', null).order('name'),
     existingStores ? Promise.resolve(existingStores) : getStores(),
     supabase.from('product_lock_states').select('product_id').eq('is_locked', true),
   ]);
   if (prodRes.error) {
     console.warn('getProducts error:', prodRes.error.message);
     return [];
+  }
+  if (lockRes.error) {
+    console.warn('getProducts lock query error:', lockRes.error.message);
   }
   const visibleStoreIds = new Set(stores.map((s) => s.id));
   const lockedIds = new Set((lockRes.data || []).map((r: { product_id: string }) => r.product_id));
@@ -168,13 +171,46 @@ export async function getProducts(existingStores?: Store[]): Promise<Product[]> 
   );
 }
 
-export async function getStoreByTrn(trn: string): Promise<Store | null> {
+/**
+ * Targeted product fetch for a single store page (avoids scanning the entire products table).
+ */
+export async function getPublicStoreProducts(
+  storeId: string,
+  includeLocked = false
+): Promise<Product[]> {
+  const [prodRes, lockRes] = await Promise.all([
+    supabase
+      .from('products')
+      .select('*')
+      .eq('store_id', storeId)
+      .is('marketplace_removed_at', null)
+      .order('name'),
+    includeLocked
+      ? Promise.resolve({ data: [], error: null })
+      : supabase.from('product_lock_states').select('product_id').eq('is_locked', true),
+  ]);
+  if (prodRes.error) {
+    console.warn('getPublicStoreProducts error:', prodRes.error.message);
+    return [];
+  }
+  const lockedIds = new Set((lockRes.data || []).map((r: { product_id: string }) => r.product_id));
+  return ((prodRes.data || []) as Product[]).filter(
+    (p) => !p.marketplace_removed_at && (includeLocked || !lockedIds.has(p.id))
+  );
+}
+
+export async function getStoreByTrn(
+  trn: string,
+  viewerUserId?: string | null
+): Promise<Store | null> {
   const [{ data, error }, premiumIds] = await Promise.all([
     supabase.from('stores').select('*').eq('trn_code', trn).maybeSingle(),
     getPremiumStoreIds(),
   ]);
   if (error || !data || data.marketplace_removed_at) return null;
   const store = data as Store;
+  const isOwner = Boolean(viewerUserId && store.user_id && viewerUserId === store.user_id);
+  if (!isOwner && !isStorePubliclyVisible(store)) return null;
   return { ...store, is_premium: Boolean(store.is_premium || premiumIds.has(store.id)) };
 }
 
@@ -236,7 +272,20 @@ export async function getRelatedProducts(
   currentStoreIsPremium: boolean
 ): Promise<{ products: Product[]; storeMap: Record<string, Store> }> {
   try {
-    const [stores, premiumIds] = await Promise.all([getStores(), getPremiumStoreIds()]);
+    const [stores, premiumIds, catProdRes, lockRes] = await Promise.all([
+      getStores(),
+      getPremiumStoreIds(),
+      supabase
+        .from('products')
+        .select('*')
+        .eq('category', currentProduct.category)
+        .eq('in_stock', true)
+        .is('marketplace_removed_at', null)
+        .neq('id', currentProduct.id)
+        .limit(40),
+      supabase.from('product_lock_states').select('product_id').eq('is_locked', true),
+    ]);
+    if (catProdRes.error) return { products: [], storeMap: {} };
     if (currentStoreIsPremium) premiumIds.add(currentProduct.store_id);
 
     const enrichedStores = stores.map((s) => ({
@@ -248,14 +297,14 @@ export async function getRelatedProducts(
       storeMap[s.id] = s;
     });
 
-    const allProducts = await getProducts(enrichedStores);
-    const related = allProducts
+    const lockedIds = new Set((lockRes.data || []).map((r: { product_id: string }) => r.product_id));
+    const related = ((catProdRes.data || []) as Product[])
       .filter(
         (p) =>
           p.id !== currentProduct.id &&
-          p.category === currentProduct.category &&
           Boolean(p.in_stock) &&
           hasAvailableQuantity(p) &&
+          !lockedIds.has(p.id) &&
           Boolean(storeMap[p.store_id])
       )
       .sort((a, b) => Number(Boolean(storeMap[b.store_id]?.is_premium)) - Number(Boolean(storeMap[a.store_id]?.is_premium)))
