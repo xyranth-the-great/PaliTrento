@@ -24,6 +24,7 @@
     },
     "android": {
       "package": "com.palitrento.mobile",
+      "versionCode": 4,
       "googleServicesFile": "./google-services.json",
       "backgroundColor": "#fcf9f2",
       "adaptiveIcon": {
